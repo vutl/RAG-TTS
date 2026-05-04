@@ -1,0 +1,148 @@
+:root {
+  --bg: #0f172a;
+  --panel: #111827;
+  --line: #334155;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #22c55e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "IBM Plex Sans", sans-serif;
+  background: radial-gradient(circle at 20% 10%, #1f2937, var(--bg));
+  color: var(--text);
+}
+
+.page {
+  width: min(900px, 92vw);
+  margin: 28px auto;
+  display: grid;
+  gap: 16px;
+}
+
+.panel {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+  background: color-mix(in oklab, var(--panel), black 8%);
+}
+
+h1,
+h2 {
+  margin-top: 0;
+}
+
+label {
+  display: block;
+  margin: 10px 0 6px;
+  color: var(--muted);
+}
+
+input,
+textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: #0b1220;
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px;
+}
+
+button {
+  margin-top: 12px;
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 16px;
+  background: linear-gradient(90deg, #4ade80, var(--accent));
+  color: #052e16;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.record-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.workspace-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.workspace-row input {
+  flex: 1;
+}
+
+.workspace-row button {
+  margin-top: 0;
+  white-space: nowrap;
+}
+
+.record-state {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+#input-audio,
+#tts-audio {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pill {
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  text-transform: uppercase;
+}
+
+.pill.idle {
+  background: #334155;
+}
+
+.pill.running {
+  background: #92400e;
+}
+
+.pill.done {
+  background: #14532d;
+}
+
+.pill.error {
+  background: #7f1d1d;
+}
+
+.path-row {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+#result-box {
+  min-height: 200px;
+  background: #0b1220;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  white-space: pre-wrap;
+}

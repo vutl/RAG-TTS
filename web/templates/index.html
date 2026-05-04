@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASR -> RAG -> TTS Pipeline</title>
+  <link rel="stylesheet" href="/static/styles.css?v={{ static_version }}" />
+</head>
+<body>
+  <main class="page">
+    <section class="panel">
+      <h1>ASR -> RAG -> TTS</h1>
+      <p>Test the full API pipeline with audio upload or live microphone recording.</p>
+      <form id="pipeline-form">
+        <label>Audio Upload</label>
+        <input id="audio_file" type="file" accept="audio/*" />
+
+        <div class="record-row">
+          <button id="record-btn" type="button">Start Recording</button>
+          <button id="stop-btn" type="button" disabled>Stop</button>
+          <span id="record-state" class="record-state">No recording yet</span>
+        </div>
+
+        <audio id="input-audio" controls></audio>
+
+        <label>Workspace ID</label>
+        <div class="workspace-row">
+          <input id="workspace_id" type="text" value="{{ default_workspace_id }}" placeholder="ws_xxx" list="workspace-options" />
+          <button id="refresh-workspaces" type="button">Refresh</button>
+        </div>
+        <datalist id="workspace-options"></datalist>
+        <div class="path-row">Tip: chọn workspace từ danh sách để tránh lỗi 400 từ RAG.</div>
+
+        <label>System Prompt ID</label>
+        <input id="system_prompt_id" type="text" value="t2s" />
+
+        <label>Voice ID</label>
+        <input id="voice_id" type="text" value="Bình (nam miền Bắc)" />
+
+        <button id="submit-btn" type="submit">Run Pipeline</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="status-row">
+        <h2>Pipeline Result</h2>
+        <span id="status-pill" class="pill idle">idle</span>
+      </div>
+
+      <label>ASR Transcript</label>
+      <textarea id="asr-text" rows="5" readonly></textarea>
+      <div class="path-row">Transcript file: <span id="asr-file-path">N/A</span></div>
+
+      <label>RAG Answer</label>
+      <textarea id="rag-text" rows="6" readonly></textarea>
+
+      <label>TTS Output</label>
+      <audio id="tts-audio" controls></audio>
+      <div class="path-row">Audio file: <span id="tts-file-path">N/A</span></div>
+
+      <pre id="result-box">No result yet.</pre>
+    </section>
+  </main>
+
+  <script>
+    window.API_PREFIX = "{{ api_prefix }}";
+    window.DEFAULT_WORKSPACE_ID = "{{ default_workspace_id }}";
+  </script>
+  <script src="/static/app.js?v={{ static_version }}"></script>
+</body>
+</html>
