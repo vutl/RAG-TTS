@@ -9,7 +9,7 @@ __pycache__/
 .venv/
 venv/
 
-resources/weights/
+rag_tts_app/resources/weights/
 outputs/
 *.log
 nohup*.out

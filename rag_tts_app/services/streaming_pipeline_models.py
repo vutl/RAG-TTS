@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +23,10 @@ class StreamContext:
     temperature: float
     timeout: int
     tts_workers: int = 1
+    # perf_counter() when the HTTP request arrived; enables end-to-end (e2e_*) timings.
+    request_t0: float | None = None
+    # Set by the caller to abort the turn (barge-in / client disconnect).
+    cancel: threading.Event | None = None
 
 
 @dataclass

@@ -15,6 +15,10 @@ The app is designed as a thin integration layer around:
 
 Model weights, generated outputs, logs, and Python caches are intentionally ignored by Git.
 
+**Architecture, threading model, timing definitions and design trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
+
+> I built the first version of this pipeline at ATIN. This repository is my independent continuation of it; see [Changes since the ATIN version](docs/ARCHITECTURE.md#changes-since-the-atin-version).
+
 ## What This App Does
 
 - Accepts microphone recordings or uploaded audio from the UI.
@@ -28,64 +32,179 @@ Model weights, generated outputs, logs, and Python caches are intentionally igno
 ## Repository Layout
 
 ```text
-rag_tts_app/
-  api/
-    app.py                         FastAPI app and UI mount
-    routers/
-      pipeline_stream.py           ASR->RAG->TTS and RAG->TTS streaming endpoints
-      rag.py                       RAG helper endpoints
-      rag_tts.py                   non-stream RAG/TTS endpoints
-      tts.py                       TTS endpoints
-      asr.py                       ASR endpoints
-  core/
-    settings.py                    environment-driven app settings
-  services/
-    asr_zipformer_service.py       Zipformer ASR wrapper
-    rag_stream_client.py           RAG SSE delta client
-    rag_tts_service.py             VieNeu runtime and non-stream helpers
-    streaming_pipeline_custom.py   main custom streaming pipeline
-    streaming_pipeline_pipecat.py  experimental Pipecat-style pipeline
-    streaming_text_aggregator.py   RAG delta -> TTS segment logic
-  web/
-    templates/index.html           browser UI
-    static/app.js                  UI stream parser and audio playback
-    static/styles.css              UI styles
+RAG-TTS/
+├── rag_tts_app/
+│   ├── api/
+│   │   ├── app.py                   FastAPI app, UI pages (/ui, /ui/live)
+│   │   └── routers/
+│   │       ├── pipeline_stream.py   SSE: upload → ASR → RAG → TTS
+│   │       ├── realtime.py          WebSocket: streaming ASR, voice turns, barge-in
+│   │       ├── asr.py, tts.py, rag.py, rag_tts.py
+│   ├── core/settings.py             all configuration (env vars)
+│   ├── services/
+│   │   ├── streaming_pipeline_custom.py   RAG → segments → N TTS workers → ordered output
+│   │   ├── streaming_text_aggregator.py   LLM tokens → speakable phrases
+│   │   ├── ordered_buffer.py              re-sequencing by segment id
+│   │   ├── streaming_asr/                 VAD, ASR sessions (vad_offline / online)
+│   │   ├── asr_zipformer_service.py       offline Zipformer (sherpa-onnx)
+│   │   └── rag_stream_client.py           client for the RAG service
+│   ├── web/                         browser UI (static JS + templates)
+│   └── resources/weights/           model cache, downloaded on first run (gitignored)
+├── scripts/
+│   ├── run.sh                       start the server (reads .env)
+│   ├── fake_rag_server.py           stand-in RAG service for testing without one
+│   ├── stream_asr_client.py         real-time streaming latency test
+│   └── bench_latency.py             end-to-end latency benchmark
+├── tests/                           pytest, runs without GPU or weights
+├── docs/ARCHITECTURE.md             diagrams, timing definitions, trade-offs
+├── pyproject.toml
+└── .env.example
 ```
 
-## Requirements
+## Run on a new machine
 
-This repo contains the application code only. It expects the runtime environment to already have the RAG API, VieNeu-TTS, ASR dependencies, and model weights available.
+The app is the voice layer only. It needs three things around it:
 
-Typical runtime dependencies include:
+| Part | What it is | Where it comes from | Hardware |
+|---|---|---|---|
+| ASR | `hynt/Zipformer-30M-RNNT-6000h` (+ Silero VAD for live mode) | downloaded automatically on first use | CPU |
+| TTS | VieNeu-TTS (`pip install vieneu`) | installed separately (step 2) | NVIDIA GPU recommended; CPU "turbo" mode works but is slower |
+| RAG | any service that implements the [RAG backend contract](#rag-backend-contract) | your own service, or `scripts/fake_rag_server.py` for testing | depends on the LLM |
 
-- `fastapi`
-- `uvicorn`
-- `requests`
-- `numpy`
-- `soundfile`
-- `torch`
-- `torchaudio`
-- `sherpa-onnx`
-- `sentencepiece`
-- VieNeu-TTS importable as `vieneu`, or available at `../VieNeu-TTS/src`
+What works with what:
 
-Weights are not tracked:
+| You have | You can run |
+|---|---|
+| this repo only | tests (`pytest`), streaming ASR (`/api/asr/stream`, `/api/asr/transcribe`) with `RAG_TTS_PRELOAD_TTS=0` |
+| + VieNeu-TTS | the full voice loop with the fake RAG server (`/ui`, `/ui/live`): speech in, a canned spoken answer out |
+| + a real RAG service | real answers from documents |
+
+### 1. Python environment
+
+Use Python 3.10–3.12 (the widest wheel support for PyTorch and the speech libraries).
+
+```bash
+git clone https://github.com/vutl/RAG-TTS.git && cd RAG-TTS
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -U pip
+pip install -e ".[dev]"
+cp .env.example .env
+pytest -q                     # should pass without GPU or weights; one real-model test is skipped
+```
+
+System packages: **FFmpeg** (decodes browser recordings, which are webm/opus) and **eSpeak NG** (needed by VieNeu-TTS):
+
+```bash
+sudo apt install ffmpeg espeak-ng          # Ubuntu / Debian
+brew install ffmpeg espeak                 # macOS
+```
+
+### 2. VieNeu-TTS
+
+```bash
+pip install vieneu
+```
+
+For GPU mode, follow the GPU instructions in the [VieNeu-TTS README](https://github.com/pnnbao97/VieNeu-TTS) for the version you install. The app creates the engine as `Vieneu(mode="fast", backbone_device="cuda", ...)` on GPU, or as `Vieneu(mode="turbo", device="cpu")` without one (see `_resolve_profile` in `services/rag_tts_service.py`). This code was written against the VieNeu-TTS release used at the time (`from vieneu import Vieneu`). If a newer release changed that constructor, pin an older `vieneu` version or adjust `_resolve_profile`.
+
+Instead of installing the package, you can clone VieNeu-TTS and point `VIENEU_SRC` to its `src/` folder.
+
+| `RAG_TTS_MODE` / `RAG_TTS_DEVICE` | Result |
+|---|---|
+| `auto` / `auto` (default) | GPU "fast" mode if CUDA is available, otherwise CPU "turbo" |
+| `turbo` / `cpu` | force CPU |
+| `turbo` / `gpu` | turbo mode on GPU |
+
+If GPU initialisation fails with CUDA out of memory, the app falls back to CPU turbo and reports it in `/api/rag-tts/health`.
+
+### 3. A RAG backend
+
+Without access to a real RAG service, start the stand-in. It streams a fixed Vietnamese answer that repeats your question, so you can hear the whole loop work:
+
+```bash
+python scripts/fake_rag_server.py --port 1459        # terminal 1
+```
+
+`.env` already points to it (`RAG_CHAT_URL=http://127.0.0.1:1459/chat`, `RAG_WORKSPACE_ID=default`).
+
+### 4. Start the app
+
+```bash
+./scripts/run.sh                                      # terminal 2, reads .env
+# or: RAG_TTS_WORKERS=2 python -m uvicorn rag_tts_app.api.app:app --host 127.0.0.1 --port 8050
+```
+
+The first start downloads the ASR weights into `rag_tts_app/resources/weights/` and the VieNeu models into the Hugging Face cache, so it takes a while. Later starts are fast. To start without TTS (ASR only), set `RAG_TTS_PRELOAD_TTS=0`.
+
+### 5. Check each part, in this order
+
+```bash
+# TTS loaded? Shows the mode (fast / turbo) and device
+curl http://127.0.0.1:8050/api/rag-tts/health
+
+# Offline ASR on a file (wav/flac/mp3/m4a/ogg)
+curl -F audio=@question.wav http://127.0.0.1:8050/api/asr/transcribe
+
+# Streaming ASR: end-of-speech -> transcript latency
+python scripts/stream_asr_client.py --url ws://127.0.0.1:8050/api/asr/stream question.wav
+
+# RAG -> TTS without ASR
+curl -N -X POST http://127.0.0.1:8050/api/pipeline/rag-tts/stream \
+     -F question="thời hạn nộp báo cáo là ngày bao nhiêu" -F workspace_id=default | head -c 600
+```
+
+Then open the UIs:
+
+- `http://127.0.0.1:8050/ui`: record or upload a question, watch transcript, answer and timings, hear the answer.
+- `http://127.0.0.1:8050/ui/live`: hands-free mode; talk, pause, listen, and talk over the answer to interrupt it.
+
+The microphone only works on `localhost` or HTTPS (see [Browser Microphone Access](#browser-microphone-access)).
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `ImportError: VieNeu-TTS is not installed` at startup | Install `vieneu` or set `VIENEU_SRC`; or start with `RAG_TTS_PRELOAD_TTS=0` to run without TTS |
+| Upload from the browser fails in ASR | FFmpeg missing (webm/opus cannot be decoded). With torchaudio ≥ 2.9, `torchaudio.load` also needs `pip install torchcodec` |
+| `RAG rejected request (422): workspace_id or document_ids is required` | Set `RAG_WORKSPACE_ID` (or pick a workspace in the UI) |
+| `error` event with `stage: tts_init` | TTS failed to load. The message says why; check `/api/rag-tts/health` |
+| Microphone button does nothing | Page not on `localhost`/HTTPS, or mic permission denied |
+| Live mode: the answer interrupts itself | Speaker audio leaks into the mic. Use headphones, or untick "Barge-in" on `/ui/live` |
+| Live mode cuts you off mid-sentence | Raise `RAG_TTS_VAD_MIN_SILENCE_S` (default 0.5) |
+
+## RAG backend contract
+
+Any RAG service works if it implements these endpoints (this is everything `rag_stream_client.py` and `routers/rag.py` use):
 
 ```text
-resources/weights/
-outputs/
+POST /chat?stream=true
+  body: {"question": str, "history": [[user, assistant], ...],
+         "workspace_id": str  and/or  "document_ids": [str], "system_prompt_id": str (optional)}
+  response: text/event-stream, one line per token
+         data: {"delta": "..."}
+         ...
+         data: [DONE]            (or data: {"done": true})
+
+POST /chat                       same body, no stream
+  response: {"answer": str, "source_documents": [str], "workspace_id": str}
+
+GET /workspaces
+  response: [{"workspace_id": str, "name": str}, ...]
 ```
+
+`scripts/fake_rag_server.py` is a 60-line reference implementation of this contract.
 
 ## Configuration
 
-Configuration is read from environment variables in `core/settings.py`.
+Configuration is read from environment variables in `rag_tts_app/core/settings.py`.
+Copy `.env.example` to `.env` for local defaults.
 
 Common variables:
 
 ```bash
-RAG_CHAT_URL=http://192.168.1.198:1459/chat
-RAG_WORKSPACE_ID=ws_779e3e04
-RAG_SYSTEM_PROMPT_ID=t2s
+RAG_CHAT_URL=http://127.0.0.1:1459/chat
+RAG_WORKSPACE_ID=default
+RAG_SYSTEM_PROMPT_ID=rag_answer
 
 RAG_TTS_OUTPUT_DIR=outputs
 RAG_TTS_MODE=auto
@@ -95,6 +214,8 @@ RAG_TTS_WORKERS=2
 RAG_TTS_SEGMENT_MAX_CHARS=160
 RAG_TTS_SEGMENT_MIN_CHARS=20
 RAG_TTS_SEGMENT_IDLE_MS=700
+RAG_TTS_FIRST_SEGMENT_MIN_CHARS=12   # first segment may cut at a comma
+RAG_TTS_FIRST_SEGMENT_MAX_CHARS=80   # keeps time-to-first-audio low
 RAG_TTS_RAG_READ_TIMEOUT=40
 
 RAG_TTS_ASR_MODEL=zipformer
@@ -102,33 +223,64 @@ RAG_TTS_ASR_REPO_ID=hynt/Zipformer-30M-RNNT-6000h
 RAG_TTS_ASR_WEIGHTS_DIR=rag_tts_app/resources/weights/zipformer
 RAG_TTS_ASR_NUM_THREADS=4
 RAG_TTS_PRELOAD_ASR=1
+RAG_TTS_PRELOAD_TTS=1                # 0 = start without VieNeu-TTS (ASR only)
+
+# Real-time mode (/ui/live, /api/voice/ws, /api/asr/stream)
+RAG_TTS_STREAMING_ASR_BACKEND=vad_offline   # or "online" with a streaming checkpoint
+RAG_TTS_VAD_MODEL=rag_tts_app/resources/weights/vad/silero_vad.onnx   # downloaded if missing
+RAG_TTS_VAD_MIN_SILENCE_S=0.5               # end-of-turn hangover: main latency knob
+RAG_TTS_ONLINE_ASR_DIR=rag_tts_app/resources/weights/streaming_zipformer
+RAG_TTS_PRELOAD_STREAMING_ASR=0
 ```
 
 `RAG_TTS_WORKERS=2` is the recommended demo setting for the custom streaming route. It lets two TTS workers synthesize different RAG segments in parallel while an ordered emitter keeps playback in the correct segment order.
 
-## Running Locally
+## Tests
 
-From the parent project directory:
-
-```bash
-source /home/atin-tts/vutl/TTS/VieNeu-TTS/.venv/bin/activate
-cd /home/atin-tts/vutl/TTS/chunking
-RAG_TTS_WORKERS=2 python -m uvicorn rag_tts_app.api.app:app --host 127.0.0.1 --port 8050 --log-level info
-```
-
-Background run:
+The pipeline logic (segmenting, ordering, shutdown, timing), the WebSocket protocol and barge-in are tested with fake RAG/TTS/ASR, so the tests run on a laptop with no GPU or weights:
 
 ```bash
-source /home/atin-tts/vutl/TTS/VieNeu-TTS/.venv/bin/activate
-cd /home/atin-tts/vutl/TTS/chunking
-RAG_TTS_WORKERS=2 nohup python -m uvicorn rag_tts_app.api.app:app --host 127.0.0.1 --port 8050 --log-level info > nohup_rag_tts.log 2>&1 &
+pip install -e ".[dev]"
+pytest -q
 ```
 
-Open the UI:
+One test runs the real Silero VAD + Zipformer. It is skipped unless `RAG_TTS_TEST_ZIPFORMER_DIR`, `RAG_TTS_TEST_VAD_MODEL` and `RAG_TTS_TEST_WAVS` (comma-separated 16 kHz wav files) are set.
+
+## Latency Benchmark
+
+With the server running:
+
+```bash
+python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --workers 1 2 3 --hardware "<gpu>, <cpu>"
+```
+
+Writes `outputs/benchmarks/latency_<timestamp>.{json,md}` with p50/p95 for ASR time, ASR RTF, first RAG token, first audio (stage clock and end-to-end clock) and client-observed first audio.
+
+## Real-time Voice Mode (WebSocket)
+
+Open `http://127.0.0.1:8050/ui/live`. This mode is hands-free: the browser streams microphone audio, the server transcribes while you speak, a turn starts automatically when you stop, and speaking during the answer interrupts it (barge-in). The design and measurements are in [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-real-time-mode-streaming-asr-over-websocket-uilive).
+
+Protocol (both endpoints): binary frames are PCM s16le, mono, 16 kHz; control messages and results are JSON text frames.
 
 ```text
-http://127.0.0.1:8050/ui
+WS /api/asr/stream   streaming ASR only
+  -> {"type":"start","sample_rate":16000}, <PCM frames>, {"type":"stop"}
+  <- ready, partial, final {text, start_s, end_s, decode_ms, lag_ms}, done
+
+WS /api/voice/ws     ASR -> RAG -> TTS turns with barge-in
+  -> start may also carry workspace_id, document_ids, system_prompt_id, voice_id, tts_workers, barge_in
+  <- ASR events, turn_start, rag_delta, tts_chunk, timing, done {cancelled}, barge_in  (tagged turn_id)
 ```
+
+Measure end-of-speech → transcript latency by streaming wav files at real-time speed:
+
+```bash
+python scripts/stream_asr_client.py --url ws://127.0.0.1:8050/api/asr/stream samples/*.wav
+```
+
+The default `vad_offline` backend uses Silero VAD together with the offline Zipformer, because the public Vietnamese Zipformer checkpoints are offline models. To use a true streaming transducer, set `RAG_TTS_STREAMING_ASR_BACKEND=online` and put the streaming checkpoint (`encoder/decoder/joiner*.onnx`, `tokens.txt`) in `RAG_TTS_ONLINE_ASR_DIR`.
+
+> The default ASR checkpoint `hynt/Zipformer-30M-RNNT-6000h` is CC-BY-NC-ND: fine for research and demos, but a commercial deployment needs a checkpoint with a compatible license.
 
 ## Browser Microphone Access
 
@@ -138,14 +290,14 @@ Browsers allow microphone access only on secure origins:
 - `http://127.0.0.1`
 - HTTPS origins
 
-For another machine to test the UI through this server, prefer one of these:
+To use the UI from another computer than the server, use one of these:
 
 ### SSH Local Port Forward
 
 On the client machine:
 
 ```bash
-ssh -L 8050:127.0.0.1:8050 <user>@192.168.1.198
+ssh -L 8050:127.0.0.1:8050 <user>@<server-host>
 ```
 
 Then open on the client browser:
@@ -221,7 +373,7 @@ This route wraps the same RAG/TTS idea in Pipecat-style frame processors. The cu
 
 ## Custom Streaming Pipeline
 
-The main pipeline is implemented in `services/streaming_pipeline_custom.py`.
+The main pipeline is implemented in `rag_tts_app/services/streaming_pipeline_custom.py`.
 
 Runtime shape:
 
@@ -278,4 +430,4 @@ outputs/transcripts/
 - The custom route is the main route for demos.
 - `RAG_TTS_WORKERS=2` has shown better TTS latency than `1` worker in local tests.
 - `3+` workers may be slower due to GPU/runtime contention.
-- Keep model weights out of Git. The `.gitignore` excludes `resources/weights/`.
+- Keep model weights out of Git. The `.gitignore` excludes `rag_tts_app/resources/weights/`.

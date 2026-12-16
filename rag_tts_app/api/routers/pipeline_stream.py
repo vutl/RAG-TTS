@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from rag_tts_app.api.dependencies import get_app_settings, get_rag_tts_service
@@ -51,23 +53,29 @@ async def stt_rag_tts_stream(
     service: RagTtsService = Depends(get_rag_tts_service),
     settings: Settings = Depends(get_app_settings),
 ) -> StreamingResponse:
+    request_t0 = time.perf_counter()
     filename = (audio.filename or "audio.wav").lower()
     suffix = _resolve_audio_suffix(filename, audio.content_type)
     if suffix is None:
         raise HTTPException(status_code=400, detail="Unsupported audio type")
 
-    payload = audio.file.read()
+    payload = await audio.read()
 
     try:
-        import time
-
         asr_t0 = time.perf_counter()
-        transcript = service.transcribe_audio(payload, suffix=suffix)
+        # ASR is CPU-bound and synchronous. Calling it directly inside this
+        # `async def` would block the event loop, so every other request
+        # (including in-flight SSE streams) would stall until it finished.
+        transcript, asr_stats = await run_in_threadpool(service.transcribe_audio_with_stats, payload, suffix=suffix)
         asr_elapsed = time.perf_counter() - asr_t0
-        transcript_path = _write_transcript_file(transcript, settings)
+        transcript_path = await run_in_threadpool(_write_transcript_file, transcript, settings)
     except Exception as exc:
+        # Bind the message now: Python deletes `exc` when the except block ends,
+        # and the generator below only runs after this function has returned.
+        message = str(exc)
+
         async def error_stream():
-            yield sse("error", {"stage": "asr", "message": str(exc)})
+            yield sse("error", {"stage": "asr", "message": message})
 
         return StreamingResponse(error_stream(), media_type="text/event-stream")
 
@@ -77,7 +85,14 @@ async def stt_rag_tts_stream(
             {
                 "transcript": transcript,
                 "transcript_path": transcript_path,
-                "timings": {"asr": asr_elapsed},
+                "timings": {
+                    "asr": asr_elapsed,
+                    "asr_ms": asr_elapsed * 1000.0,
+                    "asr_audio_s": asr_stats["audio_s"],
+                    "asr_decode_ms": asr_stats["decode_s"] * 1000.0,
+                    "asr_rtf": asr_stats["rtf"],
+                    "e2e_asr_done_ms": (time.perf_counter() - request_t0) * 1000.0,
+                },
             },
         )
         resolved_workspace_id = (workspace_id or settings.workspace_id).strip()
@@ -100,6 +115,7 @@ async def stt_rag_tts_stream(
                 temperature=temperature,
                 timeout=timeout,
                 tts_workers=_resolve_tts_workers(tts_workers, settings),
+                request_t0=request_t0,
             ),
         )
         async for chunk in inner.body_iterator:
@@ -190,8 +206,10 @@ def rag_tts_pipecat_stream(
             ),
         )
     except ModuleNotFoundError as exc:
+        message = f"Pipecat import failed: {exc}"
+
         def error_stream():
-            yield sse("error", {"stage": "pipecat", "message": f"Pipecat import failed: {exc}"})
+            yield sse("error", {"stage": "pipecat", "message": message})
 
         return StreamingResponse(error_stream(), media_type="text/event-stream")
 

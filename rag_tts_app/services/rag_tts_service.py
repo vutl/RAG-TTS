@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import json
+import os
 import sys
 import time
 from threading import Lock
@@ -16,19 +17,54 @@ from rag_tts_app.schemas.rag_tts import SttRagTtsResponse, SynthesizeRequest, Sy
 from rag_tts_app.services.asr_zipformer_service import ZipformerAsrService
 
 
+def _vieneu_src_candidates() -> list[Path]:
+    package_root = Path(__file__).resolve().parents[1]
+    repo_root = package_root.parent
+    parent_dir = repo_root.parent
+
+    candidates: list[Path] = []
+    for env_name in ("VIENEU_SRC", "RAG_TTS_VIENEU_SRC"):
+        env_value = (os.getenv(env_name) or "").strip()
+        if env_value:
+            candidates.append(Path(env_value).expanduser())
+
+    candidates.extend(
+        [
+            repo_root / "VieNeu-TTS" / "src",
+            parent_dir / "VieNeu-TTS" / "src",
+            parent_dir / "chunking" / "VieNeu-TTS" / "src",
+        ]
+    )
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(resolved)
+    return unique
+
+
 def _load_vieneu_class() -> Any:
     try:
         from vieneu import Vieneu  # type: ignore
 
         return Vieneu
     except ImportError:
-        candidate = Path(__file__).resolve().parents[3] / "VieNeu-TTS" / "src"
-        if candidate.exists():
-            sys.path.insert(0, str(candidate))
-            from vieneu import Vieneu  # type: ignore
+        for candidate in _vieneu_src_candidates():
+            if candidate.exists():
+                sys.path.insert(0, str(candidate))
+                from vieneu import Vieneu  # type: ignore
 
-            return Vieneu
-        raise
+                return Vieneu
+
+        searched = ", ".join(str(path) for path in _vieneu_src_candidates())
+        raise ImportError(
+            "VieNeu-TTS is not installed. Install `vieneu` or clone VieNeu-TTS and set "
+            f"VIENEU_SRC. Searched: {searched}"
+        )
 
 
 def _has_cuda() -> bool:
@@ -185,14 +221,22 @@ class RagTtsService:
             )
         self._asr.initialize()
 
-    def transcribe_audio(self, audio_bytes: bytes, *, suffix: str) -> str:
+    def get_asr(self) -> ZipformerAsrService:
+        """The shared offline Zipformer service (also used by streaming ASR)."""
         if self._asr is None:
             self._asr = ZipformerAsrService(
                 repo_id=self.settings.asr_repo_id,
                 local_dir=self.settings.asr_weights_dir,
                 num_threads=self.settings.asr_num_threads,
             )
-        return self._asr.transcribe_audio_bytes(audio_bytes, suffix=suffix)
+        return self._asr
+
+    def transcribe_audio(self, audio_bytes: bytes, *, suffix: str) -> str:
+        text, _ = self.transcribe_audio_with_stats(audio_bytes, suffix=suffix)
+        return text
+
+    def transcribe_audio_with_stats(self, audio_bytes: bytes, *, suffix: str) -> tuple[str, dict[str, float]]:
+        return self.get_asr().transcribe_audio_bytes_with_stats(audio_bytes, suffix=suffix)
 
     def ask_rag(
         self,

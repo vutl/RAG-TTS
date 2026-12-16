@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import tempfile
 from threading import Lock
+import time
 from typing import Any
 
 from huggingface_hub import snapshot_download
@@ -80,10 +81,17 @@ class ZipformerAsrService:
             )
 
     def transcribe_audio_bytes(self, audio_bytes: bytes, suffix: str = ".wav") -> str:
+        text, _ = self.transcribe_audio_bytes_with_stats(audio_bytes, suffix=suffix)
+        return text
+
+    def transcribe_audio_bytes_with_stats(self, audio_bytes: bytes, suffix: str = ".wav") -> tuple[str, dict[str, float]]:
+        """Return (transcript, stats). stats splits load/resample time from decode time
+        and reports the real-time factor: rtf = decode_s / audio_s (< 1 is faster than real time)."""
         self.initialize()
         if self._recognizer is None:
             raise RuntimeError("Zipformer recognizer is not initialized")
 
+        load_t0 = time.perf_counter()
         # torchaudio file-like support can vary by backend; temp file path is safer.
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
             tmp.write(audio_bytes)
@@ -93,6 +101,7 @@ class ZipformerAsrService:
         if waveform.dim() != 2:
             raise ValueError("Unexpected audio tensor shape")
 
+        # Model expects 16 kHz mono float32 (80-dim fbank is computed inside sherpa-onnx).
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
 
@@ -100,11 +109,33 @@ class ZipformerAsrService:
             waveform = torchaudio.functional.resample(waveform, sample_rate, 16000)
             sample_rate = 16000
 
-        mono = waveform.squeeze(0)
-        wav_np = mono.cpu().numpy().astype(np.float32)
+        wav_np = waveform.squeeze(0).cpu().numpy().astype(np.float32)
+        load_s = time.perf_counter() - load_t0
 
+        decode_t0 = time.perf_counter()
+        # A fresh stream per request: the recognizer is shared, the stream is not.
         stream = self._recognizer.create_stream()
         stream.accept_waveform(sample_rate, wav_np)
+        self._recognizer.decode_stream(stream)
+        result = stream.result
+        decode_s = time.perf_counter() - decode_t0
+
+        audio_s = len(wav_np) / float(sample_rate)
+        stats = {
+            "audio_s": audio_s,
+            "load_s": load_s,
+            "decode_s": decode_s,
+            "rtf": decode_s / audio_s if audio_s > 0 else 0.0,
+        }
+        return str(result.text if result else "").strip().lower(), stats
+
+    def transcribe_samples(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
+        """Decode float32 mono samples already in memory (used by streaming ASR)."""
+        self.initialize()
+        if self._recognizer is None:
+            raise RuntimeError("Zipformer recognizer is not initialized")
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
         self._recognizer.decode_stream(stream)
         result = stream.result
         return str(result.text if result else "").strip().lower()
