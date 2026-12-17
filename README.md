@@ -56,6 +56,7 @@ RAG-TTS/
 │   ├── stream_asr_client.py         real-time streaming latency test
 │   └── bench_latency.py             end-to-end latency benchmark
 ├── tests/                           pytest, runs without GPU or weights
+├── chunking/                        the RAG service used with this app (own README; documents not included)
 ├── docs/ARCHITECTURE.md             diagrams, timing definitions, trade-offs
 ├── pyproject.toml
 └── .env.example
@@ -126,6 +127,14 @@ python scripts/fake_rag_server.py --port 1459        # terminal 1
 ```
 
 `.env` already points to it (`RAG_CHAT_URL=http://127.0.0.1:1459/chat`, `RAG_WORKSPACE_ID=default`).
+
+For real answers from documents, run the RAG service in [`chunking/`](chunking/README.md) instead. It needs a GPU machine with:
+
+- **Qdrant** for vectors: `docker run -p 6333:6333 qdrant/qdrant`
+- an **OpenAI-compatible LLM endpoint** (vLLM, e.g. `Qwen/Qwen2.5-7B-Instruct`), plus local embedding and reranker models (paths in `chunking/app/core/config.py`)
+- your own documents, ingested with `chunking/scripts/ingest.py`. The repository ships no documents.
+
+Configure it from `chunking/README.md` (§ Configuration), start it on port 1459, create a workspace, and put that workspace id in `RAG_WORKSPACE_ID`.
 
 ### 4. Start the app
 

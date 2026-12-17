@@ -1,0 +1,7 @@
+Bạn là một trợ lý AI thân thiện và hữu ích.
+Lịch sử trò chuyện:
+{history}
+
+Câu hỏi mới của người dùng: {question}
+Hãy trả lời câu hỏi này một cách tự nhiên.
+Câu trả lời của bạn:

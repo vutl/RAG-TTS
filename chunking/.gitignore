@@ -1,0 +1,45 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+
+# Output
+output/
+output/
+
+# Environment
+.env
+
+# PDF files (optional - uncomment if needed)
+# *.pdf
+
+# OS
+.DS_Store
+Thumbs.db
+
+models/
+
+foo.ipynb
+
+debug_results/
+bm25_indexes/
+scripts/gen_test_set.py
+*.png
+*.jpg
+*.jpeg
+data/
+images_huongdansudung/
+images_rui_ro/
+images_danh_gia/
+NexusRAG
+plan.md

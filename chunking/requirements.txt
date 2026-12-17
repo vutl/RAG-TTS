@@ -1,0 +1,29 @@
+PyMuPDF
+# camelot-py
+pandas
+Pillow
+python-dotenv
+opencv-python
+ghostscript
+python-docx
+sentence-transformers
+qdrant-client
+langgraph
+fastapi
+uvicorn[standard]
+# pydantic==2.7.1
+python-dotenv
+bcrypt
+passlib
+python-jose
+cryptography
+pydantic
+pydantic-settings
+prettytable
+sentencepiece
+protobuf
+rank-bm25 
+pyvi
+openai
+ijson
+docling
