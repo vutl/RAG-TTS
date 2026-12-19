@@ -69,7 +69,7 @@ The app is the voice layer only. It needs three things around it:
 | Part | What it is | Where it comes from | Hardware |
 |---|---|---|---|
 | ASR | `hynt/Zipformer-30M-RNNT-6000h` (+ Silero VAD for live mode) | downloaded automatically on first use | CPU |
-| TTS | VieNeu-TTS (`pip install vieneu`) | installed separately (step 2) | NVIDIA GPU recommended; CPU "turbo" mode works but is slower |
+| TTS | VieNeu-TTS v3 Turbo by default (`pip install vieneu transformers safetensors`); the original ATIN engine is available as a legacy mode | installed separately (step 2) | NVIDIA GPU recommended (v3 Turbo needs ~0.5 GB VRAM); CPU works but is slower |
 | RAG | any service that implements the [RAG backend contract](#rag-backend-contract) | your own service, or `scripts/fake_rag_server.py` for testing | depends on the LLM |
 
 What works with what:
@@ -103,20 +103,24 @@ brew install ffmpeg espeak                 # macOS
 ### 2. VieNeu-TTS
 
 ```bash
-pip install vieneu
+pip install vieneu transformers safetensors   # v3 Turbo on GPU (PyTorch) or CPU (ONNX)
 ```
 
-For GPU mode, follow the GPU instructions in the [VieNeu-TTS README](https://github.com/pnnbao97/VieNeu-TTS) for the version you install. The app creates the engine as `Vieneu(mode="fast", backbone_device="cuda", ...)` on GPU, or as `Vieneu(mode="turbo", device="cpu")` without one (see `_resolve_profile` in `services/rag_tts_service.py`). This code was written against the VieNeu-TTS release used at the time (`from vieneu import Vieneu`). If a newer release changed that constructor, pin an older `vieneu` version or adjust `_resolve_profile`.
+`transformers` and `safetensors` are only needed for the GPU path; CPU runs on ONNX Runtime with the plain `vieneu` install. Keep your CUDA build of `torch`: the `vieneu[cuda]` extra pins an older torch, which on Windows can replace it with a CPU-only build.
+
+Two engines are supported (see `_resolve_profile` in `services/rag_tts_service.py`):
+
+| `RAG_TTS_MODE` | Engine | Notes |
+|---|---|---|
+| `auto` (default) / `v3turbo` | VieNeu-TTS **v3 Turbo**, 48 kHz | GPU if CUDA is available, else CPU. Measured on an RTX 2070: 0.3–0.65 s per sentence once warm (RTF ≈ 0.13), 0.5 GB peak VRAM |
+| `fast` / `legacy` | VieNeu-TTS v1 backbone on **LMDeploy** + NeuCodec, 24 kHz | **The engine the system ran on at ATIN** (`memory_util=0.3`, `max_batch_size=4`). Newer `vieneu` releases mark it legacy. Needs `pip install lmdeploy "vieneu[legacy]"` and is best run on Linux/WSL (Triton codec, LMDeploy pins its own torch version) |
+| `turbo` | legacy v2 Turbo | needs `llama-cpp-python` on CPU |
+
+`RAG_TTS_DEVICE=cpu` forces CPU for v3 Turbo. If GPU initialisation fails with a CUDA error (e.g. out of memory), the app falls back to v3 Turbo on CPU and reports it in `/api/rag-tts/health` (`init_kwargs.fallback_from`).
+
+> **Note on latency numbers.** The ATIN measurements (2 workers faster than 1, 3+ slower; 4–9 s to first audio) were taken on the legacy `fast` engine. Numbers measured with v3 Turbo are a different engine and should be reported separately.
 
 Instead of installing the package, you can clone VieNeu-TTS and point `VIENEU_SRC` to its `src/` folder.
-
-| `RAG_TTS_MODE` / `RAG_TTS_DEVICE` | Result |
-|---|---|
-| `auto` / `auto` (default) | GPU "fast" mode if CUDA is available, otherwise CPU "turbo" |
-| `turbo` / `cpu` | force CPU |
-| `turbo` / `gpu` | turbo mode on GPU |
-
-If GPU initialisation fails with CUDA out of memory, the app falls back to CPU turbo and reports it in `/api/rag-tts/health`.
 
 ### 3. A RAG backend
 
@@ -216,7 +220,7 @@ RAG_WORKSPACE_ID=default
 RAG_SYSTEM_PROMPT_ID=rag_answer
 
 RAG_TTS_OUTPUT_DIR=outputs
-RAG_TTS_MODE=auto
+RAG_TTS_MODE=auto                    # auto | v3turbo | fast (legacy ATIN engine) | turbo
 RAG_TTS_DEVICE=auto
 RAG_TTS_WORKERS=2
 

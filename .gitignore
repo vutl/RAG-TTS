@@ -21,3 +21,5 @@ nohup*.log
 
 # chunking service documents are kept out of the repository
 chunking/data/
+
+*.egg-info/
