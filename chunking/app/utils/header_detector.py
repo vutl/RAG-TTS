@@ -3,6 +3,13 @@ import logging
 from typing import List, Dict, Tuple, Set
 from collections import defaultdict
 
+from app.utils.text_processing import is_heading_pattern
+
+
+def _contains_heading(block_text: str) -> bool:
+    # A block can hold the last line of one article plus the next heading.
+    return any(is_heading_pattern(line) for line in block_text.splitlines())
+
 logger = logging.getLogger(__name__)
 
 
@@ -99,8 +106,10 @@ def detect_header_footer_regions(
     default_header_zone = page_height * 0.1
     default_footer_zone = page_height * 0.9
     
-    header_bottom = default_header_zone
-    footer_top = default_footer_zone
+    # Without a header/footer candidate there is nothing to cut. Cutting the default 10% bands
+    # anyway dropped real content, e.g. an article heading that starts low on a page.
+    header_bottom = 0.0
+    footer_top = page_height
     
     header_candidates = []
     footer_candidates = []
@@ -126,7 +135,9 @@ def detect_header_footer_regions(
             elif block_normalized in header_patterns:
                 is_header_candidate = True
             
-            elif len(block_text) < 50:
+            # A short block at the top is usually a running header, but a section heading
+            # ("Điều 18. Thẩm quyền ...", "Chương III") that happens to open a page is content.
+            elif len(block_text) < 50 and not _contains_heading(block_text):
                 is_header_candidate = True
             
             if is_header_candidate:
@@ -141,7 +152,7 @@ def detect_header_footer_regions(
             elif block_normalized in footer_patterns:
                 is_footer_candidate = True
             
-            elif len(block_text) < 100:
+            elif len(block_text) < 100 and not _contains_heading(block_text):
                 is_footer_candidate = True
             
             if is_footer_candidate:

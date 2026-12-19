@@ -88,12 +88,37 @@ def is_table_of_contents_section(heading: str, content: str) -> bool:
         return True
     return False
 
+# Vietnamese legal documents (laws, decrees, consolidated texts) number chapters with Roman
+# numerals and articles as "Điều 113. <title>", all in body-size type, so neither the
+# multi-level number rule nor the large-font rule sees them. Case-sensitive on purpose:
+# "phần di sản" or a line that starts with a cross-reference ("Điều 36 của Bộ luật này")
+# must not become a heading.
+_LEGAL_HEADING_RE = re.compile(
+    r'^(?:(?:Chương|CHƯƠNG|Phần|PHẦN)\s+[IVXLCDM]+\b'
+    r'|Mục\s+\d+\s*$'
+    r'|Điều\s+\d+[a-zđ]?\.\s+\S)'
+)
+
+
 def is_heading_pattern(text: str) -> bool:
     text_stripped = text.strip()
     text_lower = text_stripped.lower()
     if re.match(r'^(chương|phần|chapter|part)\s+\d+', text_lower):
         return True
+    if _LEGAL_HEADING_RE.match(text_stripped):
+        return True
     return False
+
+
+# What the image pipelines store when the vision call fails: the PDF path returns
+# "[Lỗi khi tạo summary: ...]", the DOCX path a fixed English sentence. Indexing these
+# puts an error message into retrieval as if it were document content.
+_FAILED_IMAGE_SUMMARIES = ("[Lỗi khi tạo summary", "Image content (summary unavailable)", "[Không có summary]")
+
+
+def is_failed_image_summary(summary: Optional[str]) -> bool:
+    text = (summary or "").strip()
+    return not text or text.startswith(_FAILED_IMAGE_SUMMARIES)
 
 def is_valid_heading(text: str) -> bool:
     has_multilevel_number = extract_heading_number(text) is not None

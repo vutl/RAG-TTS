@@ -8,6 +8,10 @@ try:
 except ImportError:
     camelot = None
 
+# camelot-py is commented out in requirements.txt. Without it no table is ever extracted, so the
+# text pipeline must not drop the text inside table regions either (it would be lost entirely).
+TABLE_EXTRACTION_AVAILABLE = camelot is not None
+
 import fitz  
 import pandas as pd
 
@@ -337,6 +341,11 @@ def extract_tables_from_pdf(pdf_path: str, doc: Optional[fitz.Document] = None) 
     logger.info(f"Bắt đầu trích xuất bảng từ file: {pdf_path}")
     
     tables_data = []
+    if not TABLE_EXTRACTION_AVAILABLE:
+        # Same result as before (no tables), without running page.find_tables() on every page
+        # (~1.4 s/page) and logging one error per page.
+        logger.warning("camelot-py chưa cài: bỏ qua trích xuất bảng, chữ trong bảng giữ lại như text thường.")
+        return tables_data
     
     # Sử dụng doc truyền vào hoặc mở mới nếu không có
     should_close = False

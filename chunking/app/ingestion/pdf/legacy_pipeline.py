@@ -14,9 +14,10 @@ from app.ingestion.pdf.image_extractor import (
     is_text_in_table,
     is_text_in_header_footer
 )
-from app.ingestion.pdf.table_extractor import extract_tables_from_pdf
+from app.ingestion.pdf.table_extractor import TABLE_EXTRACTION_AVAILABLE, extract_tables_from_pdf
 
 from app.utils.text_processing import (
+    is_failed_image_summary,
     is_metadata_line,
     is_table_of_contents_section,
     extract_heading_number,
@@ -61,7 +62,8 @@ def extract_headings_and_text(pdf_path: str, doc: Optional[fitz.Document] = None
         page_height = page.rect.height
 
         header_bottom, footer_top = analyzer.get_header_footer_bounds(text_blocks, page_height)
-        table_bboxes = detect_table_regions(page)
+        # Table text is skipped here only when it is extracted as a table chunk.
+        table_bboxes = detect_table_regions(page) if TABLE_EXTRACTION_AVAILABLE else []
 
         dict_text = page.get_text("dict")
         blocks = dict_text.get("blocks", [])
@@ -131,10 +133,16 @@ def extract_headings_and_text(pdf_path: str, doc: Optional[fitz.Document] = None
             current_content = []
             current_page_start = elem['page']
             current_page_end = elem['page']
+        elif current_heading is None:
+            # Text before the first detected heading (a preamble, or a whole document whose
+            # headings the detector misses) used to be dropped. Open a section with it instead.
+            current_heading = elem['text']
+            current_content = []
+            current_page_start = elem['page']
+            current_page_end = elem['page']
         else:
-            if current_heading is not None:
-                current_content.append(elem['text'])
-                current_page_end = elem['page']
+            current_content.append(elem['text'])
+            current_page_end = elem['page']
 
     if current_heading is not None:
         filtered_content = [
@@ -202,8 +210,12 @@ async def create_chunks_from_pdf(
 
         image_results = await asyncio.gather(*image_tasks)
 
+        skipped_images = 0
         for images_info, _ in image_results:
             for img in images_info:
+                if is_failed_image_summary(img.get('summary')):
+                    skipped_images += 1
+                    continue
                 all_chunks.append({
                     'chunk_id': len(all_chunks) + 1,
                     'type': 'image',
@@ -220,6 +232,8 @@ async def create_chunks_from_pdf(
                 })
 
         logger.info("✓ Đã tạo %s chunks từ ảnh", len([c for c in all_chunks if c['type'] == 'image']))
+        if skipped_images:
+            logger.warning("Bỏ qua %s ảnh không tạo được summary (không index thông báo lỗi)", skipped_images)
 
         logger.info("\n[3/3] TRÍCH XUẤT TEXT THEO HEADINGS...")
         sections = extract_headings_and_text(pdf_path, doc=doc)

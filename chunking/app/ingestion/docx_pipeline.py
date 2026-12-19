@@ -24,6 +24,7 @@ from app.ingestion.docx_tables import (
 )
 from app.ingestion.heuristics import find_table_title_from_previous_elements
 from app.utils.text_processing import (
+    is_failed_image_summary,
     is_metadata_line,
     is_table_of_contents_section,
     is_valid_heading,
@@ -477,6 +478,9 @@ async def create_chunks_from_docx(
     
     docx_filename = Path(doc_path).stem
     for img in images:
+        if is_failed_image_summary(img.get('summary')):
+            logger.warning("Bỏ qua ảnh %s: không tạo được summary", img.get('filename'))
+            continue
         chunk = {
           'chunk_id': len(all_chunks) + 1, 'type': 'image', 'title': img.get('title', f"Hình ảnh: {img['filename']}"),
           'content': img.get('summary', '[Không có summary]'),
