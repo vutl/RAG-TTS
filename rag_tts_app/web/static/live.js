@@ -69,7 +69,7 @@
       case "partial": $("partial").textContent = m.text; break;
       case "final":
         $("partial").textContent = "";
-        log("user", `🗣 ${m.text}`);
+        log("user", m.text);
         $("m_final").textContent = ms(m.lag_ms); $("m_decode").textContent = ms(m.decode_ms);
         break;
       case "turn_start": activeTurn = m.turn_id; botEl = log("bot", "…"); stopPlayback(); break;

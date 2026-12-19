@@ -3,51 +3,61 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Live voice — streaming ASR → RAG → TTS</title>
+  <title>Live voice: streaming ASR → RAG → TTS</title>
   <link rel="stylesheet" href="/static/styles.css?v={{ static_version }}" />
-  <style>
-    .partial { color: #888; font-style: italic; min-height: 1.4em; }
-    .log { max-height: 320px; overflow-y: auto; font-size: 0.92em; }
-    .log .user { margin: 0.4em 0 0.1em; font-weight: 600; }
-    .log .bot { margin: 0 0 0.6em; }
-    .meta { color: #888; font-size: 0.85em; }
-    .metrics td { padding: 2px 10px 2px 0; }
-  </style>
 </head>
 <body>
   <main class="page">
-    <section class="panel">
-      <h1>Live voice</h1>
-      <p>Hands-free: speak, pause, and the answer starts playing. Speak over it to interrupt (barge-in).
-        Audio goes to the server as 16 kHz PCM over one WebSocket.</p>
+    <header class="topbar">
+      <div>
+        <h1>Vietnamese voice assistant</h1>
+        <p class="pipeline">Silero VAD → Zipformer streaming ASR → RAG (Qdrant + local LLM) → VieNeu TTS, one WebSocket</p>
+      </div>
+      <nav class="nav">
+        <a href="/ui/live" aria-current="page">Live voice</a>
+        <a href="/ui">File pipeline</a>
+      </nav>
+    </header>
 
-      <label>Workspace ID</label>
-      <input id="workspace_id" type="text" value="{{ default_workspace_id }}" />
-      <label>Voice ID</label>
-      <input id="voice_id" type="text" value="" placeholder="default" />
-      <label><input id="barge_in" type="checkbox" checked /> Barge-in (use headphones, or echo may interrupt the bot)</label>
+    <div class="layout">
+      <div class="col">
+        <section class="panel">
+          <h2>Session</h2>
+          <label for="workspace_id">Workspace ID</label>
+          <input id="workspace_id" type="text" value="{{ default_workspace_id }}" />
+          <label for="voice_id">Voice ID</label>
+          <select id="voice_id"><option value="">loading voices…</option></select>
+          <label class="check"><input id="barge_in" type="checkbox" checked /> Barge-in</label>
+          <p class="hint">Speak over the answer to interrupt it. Use headphones, otherwise the speaker echo can interrupt the bot.</p>
 
-      <div class="record-row">
-        <button id="start-btn" type="button">Start</button>
-        <button id="stop-btn" type="button" disabled>Stop</button>
-        <span id="status" class="record-state">idle</span>
+          <div class="record-row">
+            <button id="start-btn" type="button" class="primary">Start</button>
+            <button id="stop-btn" type="button" disabled>Stop</button>
+            <span id="status" class="record-state">idle</span>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Latency, last turn</h2>
+          <table class="metrics">
+            <tr><td>end of speech → final transcript</td><td id="m_final">–</td></tr>
+            <tr><td>ASR decode time of the final</td><td id="m_decode">–</td></tr>
+            <tr><td>end of speech → first audio ready</td><td id="m_e2e">–</td></tr>
+            <tr><td>first LLM token (from turn start)</td><td id="m_rag">–</td></tr>
+          </table>
+          <p class="hint">Measured on the server; browser playback adds ~20 ms scheduling.</p>
+        </section>
       </div>
 
-      <h3>You (live)</h3>
-      <div id="partial" class="partial"></div>
-      <h3>Conversation</h3>
-      <div id="log" class="log"></div>
-
-      <h3>Latency (last turn)</h3>
-      <table class="metrics">
-        <tr><td>end of speech → final transcript (server)</td><td id="m_final">–</td></tr>
-        <tr><td>ASR decode time of the final</td><td id="m_decode">–</td></tr>
-        <tr><td>end of speech → first audio ready (server)</td><td id="m_e2e">–</td></tr>
-        <tr><td>first LLM token (from turn start)</td><td id="m_rag">–</td></tr>
-      </table>
-    </section>
+      <section class="panel">
+        <h2>Conversation</h2>
+        <div id="partial" class="partial"></div>
+        <div id="log" class="log"></div>
+      </section>
+    </div>
   </main>
   <script>window.API_PREFIX = "{{ api_prefix }}";</script>
   <script src="/static/live.js?v={{ static_version }}"></script>
+  <script src="/static/voices.js?v={{ static_version }}"></script>
 </body>
 </html>

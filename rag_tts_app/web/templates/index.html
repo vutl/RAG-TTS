@@ -3,63 +3,77 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ASR -> RAG -> TTS Pipeline</title>
+  <title>File pipeline: ASR → RAG → TTS</title>
   <link rel="stylesheet" href="/static/styles.css?v={{ static_version }}" />
 </head>
 <body>
   <main class="page">
-    <section class="panel">
-      <h1>ASR -> RAG -> TTS</h1>
-      <p>Test the full API pipeline with audio upload or live microphone recording.</p>
-      <form id="pipeline-form">
-        <label>Audio Upload</label>
-        <input id="audio_file" type="file" accept="audio/*" />
-
-        <div class="record-row">
-          <button id="record-btn" type="button">Start Recording</button>
-          <button id="stop-btn" type="button" disabled>Stop</button>
-          <span id="record-state" class="record-state">No recording yet</span>
-        </div>
-
-        <audio id="input-audio" controls></audio>
-
-        <label>Workspace ID</label>
-        <div class="workspace-row">
-          <input id="workspace_id" type="text" value="{{ default_workspace_id }}" placeholder="ws_xxx" list="workspace-options" />
-          <button id="refresh-workspaces" type="button">Refresh</button>
-        </div>
-        <datalist id="workspace-options"></datalist>
-        <div class="path-row">Tip: chọn workspace từ danh sách để tránh lỗi 400 từ RAG.</div>
-
-        <label>System Prompt ID</label>
-        <input id="system_prompt_id" type="text" value="t2s" />
-
-        <label>Voice ID</label>
-        <input id="voice_id" type="text" value="Bình (nam miền Bắc)" />
-
-        <button id="submit-btn" type="submit">Run Pipeline</button>
-      </form>
-    </section>
-
-    <section class="panel">
-      <div class="status-row">
-        <h2>Pipeline Result</h2>
-        <span id="status-pill" class="pill idle">idle</span>
+    <header class="topbar">
+      <div>
+        <h1>Vietnamese voice assistant</h1>
+        <p class="pipeline">One request: audio → Zipformer ASR → RAG → VieNeu TTS</p>
       </div>
+      <nav class="nav">
+        <a href="/ui/live">Live voice</a>
+        <a href="/ui" aria-current="page">File pipeline</a>
+      </nav>
+    </header>
 
-      <label>ASR Transcript</label>
-      <textarea id="asr-text" rows="5" readonly></textarea>
-      <div class="path-row">Transcript file: <span id="asr-file-path">N/A</span></div>
+    <div class="layout">
+      <section class="panel">
+        <h2>Input</h2>
+        <form id="pipeline-form">
+          <label for="audio_file">Audio file</label>
+          <input id="audio_file" type="file" accept="audio/*" />
 
-      <label>RAG Answer</label>
-      <textarea id="rag-text" rows="6" readonly></textarea>
+          <div class="record-row">
+            <button id="record-btn" type="button" class="rec">● Record</button>
+            <button id="stop-btn" type="button" disabled>Stop</button>
+            <span id="record-state" class="record-state">No recording yet</span>
+          </div>
+          <audio id="input-audio" controls></audio>
 
-      <label>TTS Output</label>
-      <audio id="tts-audio" controls></audio>
-      <div class="path-row">Audio file: <span id="tts-file-path">N/A</span></div>
+          <label for="workspace_id">Workspace ID</label>
+          <div class="workspace-row">
+            <input id="workspace_id" type="text" value="{{ default_workspace_id }}" placeholder="ws_xxx" list="workspace-options" />
+            <button id="refresh-workspaces" type="button">Refresh</button>
+          </div>
+          <datalist id="workspace-options"></datalist>
+          <div class="path-row">Pick a workspace from the list to avoid a 400 from the RAG service.</div>
 
-      <pre id="result-box">No result yet.</pre>
-    </section>
+          <label for="system_prompt_id">System prompt ID</label>
+          <input id="system_prompt_id" type="text" value="t2s" />
+
+          <label for="voice_id">Voice ID</label>
+          <select id="voice_id"><option value="">loading voices…</option></select>
+
+          <button id="submit-btn" type="submit" class="primary wide">Run pipeline</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="status-row">
+          <h2>Result</h2>
+          <span id="status-pill" class="pill idle">idle</span>
+        </div>
+
+        <label for="asr-text">ASR transcript</label>
+        <textarea id="asr-text" rows="3" readonly></textarea>
+        <div class="path-row">Transcript file: <span id="asr-file-path">N/A</span></div>
+
+        <label for="rag-text">RAG answer</label>
+        <textarea id="rag-text" rows="8" readonly></textarea>
+
+        <label for="tts-audio">TTS output</label>
+        <audio id="tts-audio" controls></audio>
+        <div class="path-row">Audio file: <span id="tts-file-path">N/A</span></div>
+
+        <details class="raw">
+          <summary>Raw response</summary>
+          <pre id="result-box">No result yet.</pre>
+        </details>
+      </section>
+    </div>
   </main>
 
   <script>
@@ -67,5 +81,6 @@
     window.DEFAULT_WORKSPACE_ID = "{{ default_workspace_id }}";
   </script>
   <script src="/static/app.js?v={{ static_version }}"></script>
+  <script src="/static/voices.js?v={{ static_version }}"></script>
 </body>
 </html>
