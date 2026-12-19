@@ -13,6 +13,7 @@ import pytest
 
 from rag_tts_app.core.settings import Settings
 from rag_tts_app.services import streaming_pipeline_custom as pipeline
+from rag_tts_app.services.speech_text import to_speech_text
 from rag_tts_app.services.streaming_pipeline_models import StreamContext
 
 
@@ -56,6 +57,9 @@ class FakeService:
         if self.fail_init:
             raise RuntimeError("CUDA out of memory")
         return self.runtime
+
+    def speech_text(self, raw_text):
+        return to_speech_text(raw_text)
 
     def _choose_voice(self, runtime, voice_id):
         return "Binh", object()

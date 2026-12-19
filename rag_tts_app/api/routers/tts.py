@@ -11,6 +11,15 @@ from rag_tts_app.services.rag_tts_service import RagTtsService
 router = APIRouter(prefix="/tts", tags=["tts"])
 
 
+@router.get("/voices")
+def list_voices(service: RagTtsService = Depends(get_rag_tts_service)) -> dict:
+    """Preset voices for the UI's voice dropdown: {"default": id, "voices": [{"id", "label"}]}."""
+    try:
+        return service.list_voices()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not list voices: {exc}") from exc
+
+
 @router.post("/synthesize", response_model=SynthesizeResponse)
 def synthesize(
     req: SynthesizeRequest,

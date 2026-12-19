@@ -3,15 +3,25 @@ from __future__ import annotations
 import glob
 from io import BytesIO
 from pathlib import Path
-import tempfile
+import shutil
+import subprocess
 from threading import Lock
 import time
 from typing import Any
 
 from huggingface_hub import snapshot_download
 import numpy as np
+import soundfile as sf
 import torch
 import torchaudio
+
+from rag_tts_app.services.asr_hotwords import (
+    AsrTerm,
+    apply_canonical,
+    load_terms,
+    sherpa_hotword_lines,
+    write_bpe_vocab,
+)
 
 try:
     import sentencepiece as spm
@@ -27,13 +37,64 @@ except ImportError:
     SHERPA_AVAILABLE = False
 
 
+def decode_audio_bytes(audio_bytes: bytes, target_sr: int = 16000) -> np.ndarray:
+    """Decode an uploaded file to mono float32 at ``target_sr``.
+
+    WAV/FLAC/OGG are decoded in memory with soundfile. Anything else (browser
+    recordings are webm/opus) goes through the ffmpeg CLI over pipes. This avoids
+    ``torchaudio.load``, which needs torchcodec from torchaudio 2.9 on, and temp
+    files, which cannot be reopened by name on Windows while still open.
+    """
+    try:
+        data, sr = sf.read(BytesIO(audio_bytes), dtype="float32", always_2d=True)
+        wav = data.mean(axis=1)
+    except (sf.LibsndfileError, RuntimeError, TypeError):
+        wav, sr = _ffmpeg_decode(audio_bytes, target_sr), target_sr
+
+    if sr != target_sr and len(wav):
+        wav = torchaudio.functional.resample(torch.from_numpy(wav), sr, target_sr).numpy()
+    return np.ascontiguousarray(wav, dtype=np.float32)
+
+
+def _ffmpeg_decode(audio_bytes: bytes, target_sr: int) -> np.ndarray:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("Cannot decode this audio format: install FFmpeg (needed for browser webm/opus uploads)")
+    proc = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+         "-ac", "1", "-ar", str(target_sr), "-f", "f32le", "pipe:1"],
+        input=audio_bytes,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed to decode audio: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
 class ZipformerAsrService:
     """Zipformer ASR runtime with local checkpoint cache and warm reuse."""
 
-    def __init__(self, *, repo_id: str, local_dir: Path, num_threads: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        repo_id: str,
+        local_dir: Path,
+        num_threads: int = 4,
+        hotwords_file: Path | None = None,
+        hotwords_score: float = 2.0,
+        max_active_paths: int = 32,
+    ) -> None:
+        """With ``hotwords_file`` (see ``asr_hotwords``), decoding switches from
+        greedy search to modified beam search with contextual biasing, and the
+        terms' spoken forms are rewritten to their canonical spelling."""
         self.repo_id = repo_id
         self.local_dir = local_dir
         self.num_threads = num_threads
+        self.hotwords_file = Path(hotwords_file) if hotwords_file else None
+        self.hotwords_score = hotwords_score
+        self.max_active_paths = max_active_paths
+        self.terms: list[AsrTerm] = load_terms(self.hotwords_file) if self.hotwords_file else []
         self._lock = Lock()
         self._recognizer: Any | None = None
 
@@ -67,17 +128,30 @@ class ZipformerAsrService:
                     for idx in range(processor.vocab_size()):
                         f.write(f"{processor.id_to_piece(idx)} {idx}\n")
 
+            decoding: dict[str, Any] = {}
+            if self.terms:
+                # sherpa reads hotwords through a text vocabulary, not bpe.model.
+                hotwords_path = model_dir / "hotwords.sherpa.txt"
+                hotwords_path.write_text("\n".join(sherpa_hotword_lines(self.terms)) + "\n", encoding="utf-8")
+                decoding = dict(
+                    decoding_method="modified_beam_search",
+                    max_active_paths=self.max_active_paths,
+                    hotwords_file=str(hotwords_path),
+                    hotwords_score=self.hotwords_score,
+                    bpe_vocab=str(write_bpe_vocab(bpe_vocab, model_dir / "bpe.vocab")),
+                    modeling_unit="bpe",
+                )
+
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
                 encoder=encoder,
                 decoder=decoder,
                 joiner=joiner,
                 tokens=str(tokens_path),
-                bpe_vocab=str(bpe_vocab),
-                modeling_unit="bpe",
                 num_threads=self.num_threads,
                 sample_rate=16000,
                 feature_dim=80,
                 provider="cpu",
+                **decoding,
             )
 
     def transcribe_audio_bytes(self, audio_bytes: bytes, suffix: str = ".wav") -> str:
@@ -92,24 +166,9 @@ class ZipformerAsrService:
             raise RuntimeError("Zipformer recognizer is not initialized")
 
         load_t0 = time.perf_counter()
-        # torchaudio file-like support can vary by backend; temp file path is safer.
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-            tmp.write(audio_bytes)
-            tmp.flush()
-            waveform, sample_rate = torchaudio.load(tmp.name)
-
-        if waveform.dim() != 2:
-            raise ValueError("Unexpected audio tensor shape")
-
         # Model expects 16 kHz mono float32 (80-dim fbank is computed inside sherpa-onnx).
-        if waveform.shape[0] > 1:
-            waveform = waveform.mean(dim=0, keepdim=True)
-
-        if sample_rate != 16000:
-            waveform = torchaudio.functional.resample(waveform, sample_rate, 16000)
-            sample_rate = 16000
-
-        wav_np = waveform.squeeze(0).cpu().numpy().astype(np.float32)
+        wav_np = decode_audio_bytes(audio_bytes, target_sr=16000)
+        sample_rate = 16000
         load_s = time.perf_counter() - load_t0
 
         decode_t0 = time.perf_counter()
@@ -127,7 +186,7 @@ class ZipformerAsrService:
             "decode_s": decode_s,
             "rtf": decode_s / audio_s if audio_s > 0 else 0.0,
         }
-        return str(result.text if result else "").strip().lower(), stats
+        return self._postprocess(result.text if result else ""), stats
 
     def transcribe_samples(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
         """Decode float32 mono samples already in memory (used by streaming ASR)."""
@@ -138,7 +197,11 @@ class ZipformerAsrService:
         stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
         self._recognizer.decode_stream(stream)
         result = stream.result
-        return str(result.text if result else "").strip().lower()
+        return self._postprocess(result.text if result else "")
+
+    def _postprocess(self, text: str) -> str:
+        text = str(text).strip().lower()
+        return apply_canonical(text, self.terms) if self.terms else text
 
     def _resolve_model_dir(self) -> Path:
         model_dir = self.local_dir

@@ -141,6 +141,7 @@ def main() -> None:
     }
 
     first = True
+    n_failed_total = 0
     for workers in args.workers:
         rows = []
         for _ in range(args.warmup):
@@ -153,12 +154,25 @@ def main() -> None:
                 row = run_once(args.url, audio, workers, args.timeout)
                 row["run"] = i
                 rows.append(row)
+                if row.get("errors"):
+                    err = row["errors"][0]
+                    print(f"[w={workers}] {audio.name} run={i} ERROR at {err.get('stage', '?')}: {err.get('message', err)}")
+                    continue
                 print(
                     f"[w={workers}] {audio.name} run={i} asr={row.get('asr_ms', 0):.0f}ms "
                     f"first_audio(e2e)={row.get('e2e_first_audio_ms') or 0:.0f}ms "
                     f"client={row.get('client_first_audio_ms') or 0:.0f}ms"
                 )
-        report["settings"][f"workers={workers}"] = {"summary": summarize(rows), "rows": rows}
+        ok_rows = [r for r in rows if not r.get("errors")]
+        n_failed = len(rows) - len(ok_rows)
+        n_failed_total += n_failed
+        # failed runs return early and would look fast: keep them out of the statistics
+        report["settings"][f"workers={workers}"] = {
+            "summary": summarize(ok_rows),
+            "n_ok": len(ok_rows),
+            "n_failed": n_failed,
+            "rows": rows,
+        }
 
     args.out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -167,7 +181,7 @@ def main() -> None:
 
     lines = [f"# Latency benchmark {report['created']}", "", f"Hardware: {args.hardware or 'n/a'}", ""]
     for key, block in report["settings"].items():
-        lines += [f"## {key}", "", "| metric | n | p50 | p95 | min | max |", "|---|---|---|---|---|---|"]
+        lines += [f"## {key}", "", f"runs ok: {block['n_ok']}, failed: {block['n_failed']}", "", "| metric | n | p50 | p95 | min | max |", "|---|---|---|---|---|---|"]
         for m, s in block["summary"].items():
             lines.append(f"| {m} | {s['n']} | {s['p50']:.2f} | {s['p95']:.2f} | {s['min']:.2f} | {s['max']:.2f} |")
         lines.append("")
@@ -175,6 +189,8 @@ def main() -> None:
     md_path.write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
     print(f"[saved] {json_path}\n[saved] {md_path}")
+    if n_failed_total:
+        raise SystemExit(f"{n_failed_total} run(s) failed; see 'errors' in {json_path}")
 
 
 if __name__ == "__main__":

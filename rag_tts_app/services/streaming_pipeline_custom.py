@@ -115,8 +115,10 @@ def iter_pipeline_events(*, service: RagTtsService, settings: Settings, context:
                 continue
         return False
 
-    def enqueue_segment(text: str) -> None:
-        text = text.strip()
+    def enqueue_segment(raw_text: str) -> None:
+        # The UI shows the raw answer (rag_delta); TTS gets Markdown-free text.
+        raw_text = raw_text.strip()
+        text = service.speech_text(raw_text)
         if not text:
             return
         with lock:
@@ -127,7 +129,7 @@ def iter_pipeline_events(*, service: RagTtsService, settings: Settings, context:
         with lock:
             counters["segments_enqueued"] += 1
         mark("first_segment", since(t0))
-        event_q.put(("rag_segment", {"segment_id": sid, "text": text}))
+        event_q.put(("rag_segment", {"segment_id": sid, "text": text, "raw_text": raw_text}))
 
     # --- 2. RAG producer ----------------------------------------------------
     def rag_worker() -> None:

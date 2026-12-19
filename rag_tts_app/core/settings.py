@@ -36,6 +36,10 @@ class Settings:
     asr_repo_id: str = "hynt/Zipformer-30M-RNNT-6000h"
     asr_weights_dir: Path = _DEFAULT_ASR_WEIGHTS_DIR
     asr_num_threads: int = 4
+    asr_hotwords_file: Path | None = None            # domain terms -> beam search + biasing
+    asr_hotwords_score: float = 2.0
+    asr_max_active_paths: int = 32
+    tts_pronunciation_file: Path | None = None       # "ACME = ác mi" lines, see speech_text
     preload_asr: bool = True
     preload_tts: bool = True                         # 0: start without VieNeu (ASR-only machines); TTS loads on first use
     stream_segment_max_chars: int = 160
@@ -89,6 +93,18 @@ def get_settings() -> Settings:
         asr_repo_id=os.getenv("RAG_TTS_ASR_REPO_ID", "hynt/Zipformer-30M-RNNT-6000h"),
         asr_weights_dir=asr_weights_dir,
         asr_num_threads=int(os.getenv("RAG_TTS_ASR_NUM_THREADS", "4")),
+        asr_hotwords_file=(
+            _resolve_path(hotwords, base=_REPO_ROOT)
+            if (hotwords := os.getenv("RAG_TTS_ASR_HOTWORDS_FILE", "").strip())
+            else None
+        ),
+        asr_hotwords_score=float(os.getenv("RAG_TTS_ASR_HOTWORDS_SCORE", "2.0")),
+        asr_max_active_paths=int(os.getenv("RAG_TTS_ASR_MAX_ACTIVE_PATHS", "32")),
+        tts_pronunciation_file=(
+            _resolve_path(lexicon, base=_REPO_ROOT)
+            if (lexicon := os.getenv("RAG_TTS_PRONUNCIATION_FILE", "").strip())
+            else None
+        ),
         preload_asr=os.getenv("RAG_TTS_PRELOAD_ASR", "1").strip().lower() in {"1", "true", "yes", "on"},
         preload_tts=os.getenv("RAG_TTS_PRELOAD_TTS", "1").strip().lower() in {"1", "true", "yes", "on"},
         stream_segment_max_chars=int(os.getenv("RAG_TTS_SEGMENT_MAX_CHARS", "160")),

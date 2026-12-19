@@ -15,6 +15,7 @@ import requests
 from rag_tts_app.core.settings import Settings
 from rag_tts_app.schemas.rag_tts import SttRagTtsResponse, SynthesizeRequest, SynthesizeResponse
 from rag_tts_app.services.asr_zipformer_service import ZipformerAsrService
+from rag_tts_app.services.speech_text import Lexicon, load_lexicon, to_speech_text
 
 
 def _vieneu_src_candidates() -> list[Path]:
@@ -76,37 +77,45 @@ def _has_cuda() -> bool:
         return False
 
 
+# The engine deployed at ATIN: VieNeu-TTS v1 backbone served by LMDeploy + NeuCodec
+# on GPU. Newer `vieneu` releases call this a legacy mode; it needs
+# `pip install lmdeploy "vieneu[legacy]"` and works best on Linux (Triton codec).
+_LEGACY_FAST_KWARGS: dict[str, Any] = {
+    "backbone_repo": "pnnbao-ump/VieNeu-TTS",
+    "backbone_device": "cuda",
+    "codec_repo": "neuphonic/distill-neucodec",
+    "codec_device": "cuda",
+    "memory_util": 0.3,
+    "tp": 1,
+    "enable_prefix_caching": False,
+    "enable_triton": True,
+    "max_batch_size": 4,
+}
+
+# CPU fallback that needs only the minimal `vieneu` install (ONNX Runtime).
+_V3TURBO_CPU: tuple[str, dict[str, Any]] = ("v3turbo", {"device": "cpu"})
+
+
 def _resolve_profile(tts_mode: str, tts_device: str) -> tuple[str, dict[str, Any]]:
+    """Map RAG_TTS_MODE / RAG_TTS_DEVICE to a `Vieneu(mode=..., **kwargs)` call.
+
+    auto (default) -> v3turbo: GPU (PyTorch) if CUDA is available, else CPU (ONNX).
+    v3turbo        -> v3turbo on the requested device.
+    fast | legacy  -> the ATIN engine (LMDeploy backbone + NeuCodec on GPU).
+    turbo          -> legacy v2 turbo (needs llama-cpp-python on CPU).
+    """
     mode = (tts_mode or "auto").strip().lower()
     device = (tts_device or "auto").strip().lower()
 
-    if mode == "auto":
-        if _has_cuda():
-            return "fast", {
-                "backbone_repo": "pnnbao-ump/VieNeu-TTS",
-                "backbone_device": "cuda",
-                "codec_repo": "neuphonic/distill-neucodec",
-                "codec_device": "cuda",
-                "memory_util": 0.3,
-                "tp": 1,
-                "enable_prefix_caching": False,
-                "enable_triton": True,
-                "max_batch_size": 4,
-            }
-        return "turbo", {"device": "cpu"}
+    if mode in {"auto", "v3turbo"}:
+        if device == "cpu":
+            return _V3TURBO_CPU
+        if device in {"gpu", "cuda"} or _has_cuda():
+            return "v3turbo", {"device": "cuda"}
+        return _V3TURBO_CPU
 
-    if mode == "standard" and device in {"gpu", "cuda"}:
-        return "fast", {
-            "backbone_repo": "pnnbao-ump/VieNeu-TTS",
-            "backbone_device": "cuda",
-            "codec_repo": "neuphonic/distill-neucodec",
-            "codec_device": "cuda",
-            "memory_util": 0.3,
-            "tp": 1,
-            "enable_prefix_caching": False,
-            "enable_triton": True,
-            "max_batch_size": 4,
-        }
+    if mode in {"fast", "legacy"} or (mode == "standard" and device in {"gpu", "cuda"}):
+        return "fast", dict(_LEGACY_FAST_KWARGS)
 
     if mode == "turbo":
         if device in {"gpu", "cuda"}:
@@ -165,6 +174,13 @@ class RagTtsService:
         self._lock = Lock()
         self._runtime: RuntimeState | None = None
         self._asr: ZipformerAsrService | None = None
+        self.tts_lexicon: Lexicon = (
+            load_lexicon(settings.tts_pronunciation_file) if settings.tts_pronunciation_file else []
+        )
+
+    def speech_text(self, raw_text: str) -> str:
+        """Text actually sent to TTS: Markdown removed, domain words respelled."""
+        return to_speech_text(raw_text, self.tts_lexicon)
 
     def initialize(self) -> RuntimeState:
         with self._lock:
@@ -173,6 +189,7 @@ class RagTtsService:
 
             Vieneu = _load_vieneu_class()
             selected_mode, init_kwargs = _resolve_profile(self.settings.tts_mode, self.settings.tts_device)
+            selected_mode_requested = selected_mode
 
             init_t0 = time.perf_counter()
             try:
@@ -181,10 +198,11 @@ class RagTtsService:
             except Exception as exc:
                 if not _is_cuda_startup_error(exc):
                     raise
-                tts = Vieneu(mode="turbo", device="cpu")
+                fallback_mode, fallback_kwargs = _V3TURBO_CPU
+                tts = Vieneu(mode=fallback_mode, **fallback_kwargs)
                 init_elapsed = time.perf_counter() - init_t0
-                selected_mode = "turbo"
-                init_kwargs = {"device": "cpu", "fallback_from": "cuda_oom"}
+                selected_mode = fallback_mode
+                init_kwargs = {**fallback_kwargs, "fallback_from": f"{selected_mode_requested}:cuda_error"}
 
             runtime = RuntimeState(
                 tts=tts,
@@ -213,21 +231,19 @@ class RagTtsService:
         if self.settings.asr_model != "zipformer":
             raise ValueError(f"Unsupported ASR model: {self.settings.asr_model}")
 
-        if self._asr is None:
-            self._asr = ZipformerAsrService(
-                repo_id=self.settings.asr_repo_id,
-                local_dir=self.settings.asr_weights_dir,
-                num_threads=self.settings.asr_num_threads,
-            )
-        self._asr.initialize()
+        self.get_asr().initialize()
 
     def get_asr(self) -> ZipformerAsrService:
         """The shared offline Zipformer service (also used by streaming ASR)."""
         if self._asr is None:
+            s = self.settings
             self._asr = ZipformerAsrService(
-                repo_id=self.settings.asr_repo_id,
-                local_dir=self.settings.asr_weights_dir,
-                num_threads=self.settings.asr_num_threads,
+                repo_id=s.asr_repo_id,
+                local_dir=s.asr_weights_dir,
+                num_threads=s.asr_num_threads,
+                hotwords_file=s.asr_hotwords_file,
+                hotwords_score=s.asr_hotwords_score,
+                max_active_paths=s.asr_max_active_paths,
             )
         return self._asr
 
@@ -334,13 +350,21 @@ class RagTtsService:
             raise ValueError("Empty answer from RAG")
 
         if req.max_answer_chars > 0 and len(text) > req.max_answer_chars:
-            text = text[: req.max_answer_chars].rstrip()
+            cut = text[: req.max_answer_chars]
+            # end on a word boundary, not mid-word
+            text = (cut.rsplit(None, 1)[0] if " " in cut.strip() else cut).rstrip()
+
+        # The response keeps the raw answer (for display); TTS reads the cleaned text,
+        # as the streaming pipelines do. Raw Markdown made VieNeu read "**" and "|".
+        spoken = self.speech_text(text)
+        if not spoken:
+            raise ValueError("Answer has no speakable text")
 
         selected_voice_id, voice_data = self._choose_voice(runtime, req.voice_id)
 
         infer_t0 = time.perf_counter()
         audio = runtime.tts.infer(
-            text=text,
+            text=spoken,
             voice=voice_data,
             max_chars=req.max_chars,
             temperature=req.temperature,
@@ -415,6 +439,13 @@ class RagTtsService:
             voice_id=synth.voice_id,
             timings=timings,
         )
+
+    def list_voices(self) -> dict[str, Any]:
+        """Preset voices of the loaded TTS model, and the one a request without voice_id gets."""
+        runtime = self.initialize()
+        voices = runtime.tts.list_preset_voices()
+        default_id, _ = self._choose_voice(runtime, self.settings.default_voice_id.strip() or None)
+        return {"default": default_id, "voices": [{"id": vid, "label": label} for label, vid in voices]}
 
     def _choose_voice(self, runtime: RuntimeState, voice_id: str | None) -> tuple[str, Any]:
         if voice_id and voice_id in runtime.voice_cache:

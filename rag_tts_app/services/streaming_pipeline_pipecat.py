@@ -107,7 +107,7 @@ def start_pipecat_streaming_pipeline(
                 await self.push_frame(frame, direction)
 
         async def _push_segment(self, text: str) -> None:
-            clean = text.strip()
+            clean = service.speech_text(text.strip())  # Markdown-free, lexicon applied
             if not clean:
                 return
             segment_id = self._next_segment_id
