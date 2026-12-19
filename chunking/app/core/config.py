@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     QDRANT_URL: str = "http://localhost:6333"
     QDRANT_TIMEOUT_SECONDS: int = 60
 
-    VLLM_API_URL: str = "https://venular-nondiscursively-laura.ngrok-free.dev/v1"
+    VLLM_API_URL: str = "http://localhost:8000/v1"
     VLLM_API_KEY: str = "abc"
     VLLM_MODEL_NAME: str = "gemma4"
 
@@ -80,6 +80,29 @@ class Settings(BaseSettings):
 
     RERANKER_MODEL_PATH: str = "./models/Vietnamese_Reranker"
     RERANKER_IDLE_TIMEOUT_SECONDS: int = 600
+    # Truncate reranker inputs. The checkpoint allows 8192 tokens and sentence-transformers pads a
+    # batch to its longest text, so one very long chunk (e.g. a large table) made every candidate
+    # cost 8192 tokens: ~4.5 min per query on CPU. 512 is the usual reranker input length.
+    RERANKER_MAX_SEQ_LENGTH: int = 512
+    # How the reranker checkpoint is used. AITeamVN/Vietnamese_Reranker is a cross-encoder
+    # (bge-reranker-v2-m3 family): it scores a (question, passage) pair. "bi_encoder" is the
+    # original behaviour (encode both sides separately, cosine), kept as the default;
+    # "cross_encoder" uses the checkpoint as trained; "none" keeps the vector-search order.
+    RERANKER_MODE: str = "bi_encoder"
+    # Candidate search before the reranker. "dense" is the original behaviour (Qdrant vector
+    # search only); "hybrid" adds BM25 keyword search (pyvi words) and merges both lists by
+    # Reciprocal Rank Fusion, so exact names/codes the embedding misses can still be found.
+    RETRIEVAL_MODE: str = "dense"
+    HYBRID_RRF_K: int = 60
+    # Text questions search TEXT+TABLE chunks only (original). True also searches the image
+    # chunks' generated descriptions, which often hold the only text about a screen or form.
+    TEXT_SEARCH_INCLUDE_IMAGES: bool = False
+    # How a question is routed. "llm" (original): an LLM call with prompts/router.txt picks
+    # rag / rag_with_images / general. Its examples are domain-specific, and on other documents
+    # the 7B model sends in-scope questions ("thời gian thử việc tối đa?") to "general", which
+    # answers from memory without retrieval. "rules": only greetings/small talk go to general,
+    # image requests to rag_with_images, everything else to rag; no LLM call.
+    ROUTER_MODE: str = "llm"
     OCR_PAGE_CONCURRENCY: int = 2
     OCR_MAX_OUTPUT_TOKENS: int = 2048
     TEXT_CHUNK_MAX_CHARS: int = 2200

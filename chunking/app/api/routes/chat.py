@@ -1,7 +1,5 @@
-import asyncio
 import json
 import logging
-import re
 import traceback
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -39,6 +37,38 @@ async def handle_chat(
     prompt_id = request.system_prompt_id or "rag_answer"
 
     try:
+        if stream:
+            # Validate first (404/400 still possible), then stream real LLM tokens.
+            prepared = chat_service.prepare_chat(
+                question=request.question,
+                system_prompt_id=prompt_id,
+                history=request.history,
+                workspace_id=request.workspace_id,
+                document_ids=request.document_ids,
+                collections=collections,
+            )
+
+            async def event_generator():
+                try:
+                    async for kind, value in chat_service.stream_prepared_chat(prepared):
+                        if kind == "delta":
+                            yield f"data: {json.dumps({'delta': value})}\n\n"
+                        else:
+                            final_payload = {
+                                "done": True,
+                                "images": value.images,
+                                "source_collections": value.source_collections,
+                                "source_documents": value.source_document_ids,
+                                "workspace_id": value.workspace_id,
+                            }
+                            yield f"data: {json.dumps(final_payload)}\n\n"
+                except Exception as exc:  # headers are sent: report in-band, then end the stream
+                    logger.error("Lỗi khi stream câu trả lời: %s", exc)
+                    traceback.print_exc()
+                    yield f"data: {json.dumps({'error': 'Đã xảy ra lỗi nội bộ trong server.', 'done': True})}\n\n"
+
+            return StreamingResponse(event_generator(), media_type="text/event-stream")
+
         chat_result = await chat_service.chat(
             question=request.question,
             system_prompt_id=prompt_id,
@@ -47,28 +77,6 @@ async def handle_chat(
             document_ids=request.document_ids,
             collections=collections,
         )
-
-        if stream:
-
-            async def event_generator(text: str):
-                for word in re.split(r"(\s+)", text):
-                    payload = {"delta": word}
-                    yield f"data: {json.dumps(payload)}\n\n"
-                    await asyncio.sleep(0.01)
-
-                final_payload = {
-                    "done": True,
-                    "images": chat_result.images,
-                    "source_collections": chat_result.source_collections,
-                    "source_documents": chat_result.source_document_ids,
-                    "workspace_id": chat_result.workspace_id,
-                }
-                yield f"data: {json.dumps(final_payload)}\n\n"
-
-            return StreamingResponse(
-                event_generator(chat_result.answer),
-                media_type="text/event-stream",
-            )
 
         return ChatResponse(
             answer=chat_result.answer,

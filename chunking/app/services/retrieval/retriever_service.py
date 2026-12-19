@@ -13,10 +13,27 @@ from app.domain import (
 )
 from app.services.document.asset_service import AssetService
 from app.services.ml.embedding_service import EmbeddingService
+from app.core.config import get_settings
 from app.services.ml.reranker_service import RerankerService
+from app.services.retrieval.lexical_index import LexicalIndex, rrf_fuse
 from app.services.vector.vector_interfaces import VectorService
 
 logger = logging.getLogger(__name__)
+
+RETRIEVAL_MODES = ("dense", "hybrid")
+
+
+def fuse_chunks(
+    dense: list[RetrievedChunk],
+    keyword: list[RetrievedChunk],
+    *,
+    k: int = 60,
+) -> list[RetrievedChunk]:
+    """RRF over the two candidate lists, keyed by point id."""
+    by_id = {c.point_id: c for c in keyword}
+    by_id.update({c.point_id: c for c in dense})  # keep the dense copy (it carries the vector score)
+    order = rrf_fuse([[c.point_id for c in dense], [c.point_id for c in keyword]], k=k)
+    return [by_id[point_id] for point_id in order]
 
 
 class RetrieverService:
@@ -27,11 +44,29 @@ class RetrieverService:
         vector_service: VectorService,
         reranker_service: RerankerService,
         asset_service: AssetService,
+        retrieval_mode: str | None = None,
+        rrf_k: int | None = None,
+        lexical_index: LexicalIndex | None = None,
     ) -> None:
+        settings = get_settings()
         self.embedding_service = embedding_service
         self.vector_service = vector_service
         self.reranker_service = reranker_service
         self.asset_service = asset_service
+        self.retrieval_mode = (retrieval_mode or settings.RETRIEVAL_MODE).strip().lower()
+        if self.retrieval_mode not in RETRIEVAL_MODES:
+            raise ValueError(f"RETRIEVAL_MODE must be one of {RETRIEVAL_MODES}, got {self.retrieval_mode!r}")
+        self.rrf_k = rrf_k or settings.HYBRID_RRF_K
+        self.lexical_index = lexical_index
+        if self.retrieval_mode == "hybrid" and self.lexical_index is None:
+            self.lexical_index = LexicalIndex(
+                list_chunks=lambda collection: vector_service.list_workspace_chunks(collection),
+                collection_version=self._collection_version,
+            )
+
+    def _collection_version(self, collection: str) -> int:
+        info = self.vector_service.get_collection_info(collection) or {}
+        return int(info.get("points_count") or 0)
 
     async def retrieve(
         self,
@@ -46,16 +81,8 @@ class RetrieverService:
         if not workspace_collection.strip():
             return RetrievalResult.empty(question)
 
-        query_vectors = await self.embedding_service.encode_async([question])
-        query_vector = query_vectors[0]
-
-        chunks = await self.vector_service.async_query_workspace(
-            workspace_collection=workspace_collection,
-            query_vector=query_vector,
-            limit=max(initial_k, final_k),
-            chunk_types=chunk_types,
-            document_ids=document_ids,
-        )
+        limit = max(initial_k, final_k)
+        chunks = await self._candidates(question, workspace_collection, chunk_types, document_ids, limit)
 
         reranked_chunks = await asyncio.to_thread(
             self._select_chunks_with_fallback,
@@ -78,6 +105,39 @@ class RetrieverService:
             }
         )
         return result
+
+    async def _candidates(
+        self,
+        question: str,
+        workspace_collection: str,
+        chunk_types: Sequence[str | ChunkType] | None,
+        document_ids: Sequence[str] | None,
+        limit: int,
+    ) -> list[RetrievedChunk]:
+        """Dense top-``limit``; in hybrid mode fused by RRF with BM25 top-``limit``."""
+        query_vector = (await self.embedding_service.encode_async([question]))[0]
+        chunks = await self.vector_service.async_query_workspace(
+            workspace_collection=workspace_collection,
+            query_vector=query_vector,
+            limit=limit,
+            chunk_types=chunk_types,
+            document_ids=document_ids,
+        )
+        if self.retrieval_mode != "hybrid" or self.lexical_index is None:
+            return chunks
+        try:
+            keyword_chunks = await asyncio.to_thread(
+                self.lexical_index.search,
+                workspace_collection,
+                question,
+                limit=limit,
+                chunk_types=chunk_types,
+                document_ids=document_ids,
+            )
+        except Exception as exc:  # keyword search is an add-on: never fail the query
+            logger.warning("BM25 search failed, using dense results only: %s", exc)
+            return chunks
+        return fuse_chunks(chunks, keyword_chunks, k=self.rrf_k)[:limit]
 
     def _select_chunks_with_fallback(
         self,

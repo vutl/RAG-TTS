@@ -3,6 +3,7 @@ import logging
 
 from app.bot.state import GraphState
 from app.bot.utils import load_prompt
+from app.core.config import get_settings
 from app.core.llm import generate_llm_response_async
 from app.core.providers import get_asset_service, get_retriever_service
 from app.domain import ChunkType, RetrievalResult
@@ -31,6 +32,14 @@ RAG_TEMPLATE = """
 ### CÂU TRẢ LỜI (chỉ bao gồm phần trả lời cho người dùng và chỉ thị hiển thị ảnh):
 """
 
+# The text route builds its context with include_images=False, so there is never an image to
+# show. Asking for an image directive there made the model write things like "Hiển thị ảnh."
+# into the answer, which the voice app then reads aloud.
+_IMAGE_DIRECTIVE_HEADER = "### CÂU TRẢ LỜI (chỉ bao gồm phần trả lời cho người dùng và chỉ thị hiển thị ảnh):"
+RAG_TEXT_TEMPLATE = RAG_TEMPLATE.replace(
+    _IMAGE_DIRECTIVE_HEADER, "### CÂU TRẢ LỜI (chỉ bao gồm phần trả lời cho người dùng):"
+)
+
 GENERAL_TEMPLATE = """
 Lịch sử trò chuyện:
 {history}
@@ -51,6 +60,11 @@ async def route_question(state: GraphState) -> GraphState:
         logger.warning("⚠️ Không có collection được chọn. Chuyển sang chế độ general.")
         return {"route_decision": "general"}
 
+    if get_settings().ROUTER_MODE == "rules":
+        decision = rule_route(question)
+        logger.info(f"Quyết định định tuyến (rules): {decision}")
+        return {"route_decision": decision}
+
     prompt_template = load_prompt("router")
     prompt = prompt_template.format(question=question)
 
@@ -67,6 +81,34 @@ async def route_question(state: GraphState) -> GraphState:
         
     logger.info(f"Quyết định định tuyến: {decision}")
     return {"route_decision": decision}
+
+
+_SMALL_TALK_RE = re.compile(
+    r"^\s*(?:(?:xin\s+)?chào|alo|hello|hi|hey|cảm\s+ơn|cám\s+ơn|tạm\s+biệt|bye"
+    r"|bạn\s+là\s+ai|bạn\s+tên\s+(?:là\s+)?gì|bạn\s+có\s+khỏe\s+không|bạn\s+làm\s+được\s+gì)\b",
+    re.IGNORECASE,
+)
+_IMAGE_REQUEST_RE = re.compile(
+    r"(?:cho\s+(?:tôi|mình|em)\s+xem|hình\s+ảnh|sơ\s+đồ|biểu\s+đồ|bản\s+vẽ|\blogo\b)", re.IGNORECASE
+)
+
+
+def rule_route(question: str) -> str:
+    """ROUTER_MODE=rules: general only for short small talk; documents are searched otherwise."""
+    q = question.strip()
+    if _SMALL_TALK_RE.match(q) and len(q.split()) <= 8:
+        return "general"
+    if _IMAGE_REQUEST_RE.search(q):
+        return "rag_with_images"
+    return "rag"
+
+
+def _text_chunk_types() -> list[ChunkType]:
+    """TEXT+TABLE (original); also IMAGE descriptions when TEXT_SEARCH_INCLUDE_IMAGES is on."""
+    types = [ChunkType.TEXT, ChunkType.TABLE]
+    if get_settings().TEXT_SEARCH_INCLUDE_IMAGES:
+        types.append(ChunkType.IMAGE)
+    return types
 
 
 async def retrieve_text_node(state: GraphState) -> GraphState:
@@ -89,7 +131,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
             retrieval_result = await retriever_service.retrieve(
                 question=question,
                 workspace_collection=collection,
-                chunk_types=[ChunkType.TEXT, ChunkType.TABLE],
+                chunk_types=_text_chunk_types(),
                 document_ids=document_ids,
                 initial_k=15,
                 final_k=5,
@@ -172,64 +214,62 @@ async def retrieve_image_node(state: GraphState) -> GraphState:
     }
 
 
-async def generate_general_node(state: GraphState):
-    """Trả lời thông thường — dùng system_prompt động + GENERAL_TEMPLATE."""
-    logger.info("--- NODE: Trả lời thông thường (General) ---")
-    question = state["question"]
-    history = state["history"]
-    system_prompt = state.get("system_prompt", "")
-
+def _format_history(history) -> str:
     formatted_history = ""
     for user_msg, ai_msg in history:
         formatted_history += f"Người dùng: {user_msg}\nTrợ lý: {ai_msg}\n"
+    return formatted_history
 
-    full_prompt = system_prompt + "\n\n" + GENERAL_TEMPLATE.format(
+
+def build_general_prompt(state: GraphState) -> str:
+    formatted_history = _format_history(state["history"])
+    return state.get("system_prompt", "") + "\n\n" + GENERAL_TEMPLATE.format(
         history=formatted_history if formatted_history else "Chưa có",
-        question=question
+        question=state["question"],
     )
-    
-    response_text = await generate_llm_response_async(full_prompt)
+
+
+def build_rag_prompt(state: GraphState) -> str:
+    formatted_history = _format_history(state["history"])
+    context = state.get("context", "")
+    template = RAG_TEMPLATE if state.get("route_decision") == "rag_with_images" else RAG_TEXT_TEMPLATE
+    return state.get("system_prompt", "") + "\n\n" + template.format(
+        history=formatted_history if formatted_history else "Không có.",
+        context=context if context else "Không có ngữ cảnh nào được tìm thấy.",
+        question=state["question"],
+    )
+
+
+def parse_display_images(full_response_text: str) -> tuple[str, list[str]]:
+    """Split the LLM output into (user-facing text, image ids from [DISPLAY_IMAGES: ...])."""
+    display_command_match = re.search(r"\[DISPLAY_IMAGES:\s*(.*?)\]", full_response_text, re.IGNORECASE | re.DOTALL)
+    if not display_command_match:
+        return full_response_text.strip(), []
+
+    user_facing_text = re.sub(r"\[DISPLAY_IMAGES:\s*.*?\]", "", full_response_text, flags=re.IGNORECASE | re.DOTALL).strip()
+    id_string = display_command_match.group(1)
+    raw_ids = [id.strip() for id in id_string.split(',') if id.strip() and id.strip().lower() != 'none']
+
+    image_ids_to_display = []
+    for raw_id in raw_ids:
+        num_match = re.search(r'(\d+)', raw_id.upper().strip())
+        if num_match:
+            image_ids_to_display.append(f"IMG_{num_match.group(1)}")
+    return user_facing_text, image_ids_to_display
+
+
+async def generate_general_node(state: GraphState):
+    """Trả lời thông thường — dùng system_prompt động + GENERAL_TEMPLATE."""
+    logger.info("--- NODE: Trả lời thông thường (General) ---")
+    response_text = await generate_llm_response_async(build_general_prompt(state))
     return {"generation": response_text}
 
 
 async def generate_answer_node(state: GraphState) -> GraphState:
     """RAG answer — dùng system_prompt động + RAG_TEMPLATE."""
     logger.info("--- NODE: Tạo câu trả lời RAG ---")
-    question = state["question"]
-    context = state.get("context", "")
-    history = state["history"]
-    system_prompt = state.get("system_prompt", "")
-
-    formatted_history = ""
-    for user_msg, ai_msg in history:
-        formatted_history += f"Người dùng: {user_msg}\nTrợ lý: {ai_msg}\n"
-
-    full_prompt = system_prompt + "\n\n" + RAG_TEMPLATE.format(
-        history=formatted_history if formatted_history else "Không có.",
-        context=context if context else "Không có ngữ cảnh nào được tìm thấy.",
-        question=question
-    )
-
-    full_response_text = await generate_llm_response_async(full_prompt)
-
-    display_command_match = re.search(r"\[DISPLAY_IMAGES:\s*(.*?)\]", full_response_text, re.IGNORECASE | re.DOTALL)
-    
-    if display_command_match:
-        user_facing_text = re.sub(r"\[DISPLAY_IMAGES:\s*.*?\]", "", full_response_text, flags=re.IGNORECASE | re.DOTALL).strip()
-        id_string = display_command_match.group(1)
-        raw_ids = [id.strip() for id in id_string.split(',') if id.strip() and id.strip().lower() != 'none']
-        
-        image_ids_to_display = []
-        for raw_id in raw_ids:
-            clean_id = raw_id.upper().strip()
-            num_match = re.search(r'(\d+)', clean_id)
-            if num_match:
-                img_id = f"IMG_{num_match.group(1)}"
-                image_ids_to_display.append(img_id)
-    else:
-        user_facing_text = full_response_text.strip()
-        image_ids_to_display = []
-
+    full_response_text = await generate_llm_response_async(build_rag_prompt(state))
+    user_facing_text, image_ids_to_display = parse_display_images(full_response_text)
     return {"generation": user_facing_text, "selected_image_ids": image_ids_to_display}
 
 

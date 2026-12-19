@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import AsyncIterator
 
 from app.domain import DocumentStatus, RetrievalResult
 from app.services.document.document_service import DocumentService
@@ -17,6 +18,34 @@ class ChatResult:
     workspace_id: str | None = None
 
 
+@dataclass(slots=True)
+class PreparedChat:
+    inputs: dict
+    collections: list[str]
+    document_ids: list[str]
+    workspace_id: str | None
+
+
+def _result_from_state(final_state: dict, prepared: PreparedChat) -> ChatResult:
+    selected_ids = final_state.get("selected_image_ids", [])
+    image_data_map = final_state.get("image_base64_map", {})
+    images = [image_data_map[img_id] for img_id in selected_ids if img_id in image_data_map]
+    source_document_ids = _extract_source_document_ids(
+        final_state.get("retrieval_result"),
+        fallback=prepared.document_ids,
+    )
+    return ChatResult(
+        answer=final_state.get(
+            "generation",
+            "Xin lỗi, đã có lỗi xảy ra và tôi không thể tạo câu trả lời.",
+        ),
+        images=images,
+        source_collections=prepared.collections,
+        source_document_ids=source_document_ids,
+        workspace_id=final_state.get("workspace_id") or prepared.workspace_id,
+    )
+
+
 class ChatService:
     def __init__(
         self,
@@ -29,7 +58,7 @@ class ChatService:
         self.workspace_service = workspace_service
         self.document_service = document_service
 
-    async def chat(
+    def prepare_chat(
         self,
         *,
         question: str,
@@ -38,7 +67,12 @@ class ChatService:
         workspace_id: str | None = None,
         document_ids: list[str] | None = None,
         collections: list[str] | None = None,
-    ) -> ChatResult:
+    ) -> PreparedChat:
+        """Validate the request and build the graph inputs.
+
+        Raises KeyError (unknown system prompt) or ValueError (nothing indexed to query) before any
+        LLM work, so the HTTP layer can still answer 404/400 for streaming requests.
+        """
         prompt_data = self.system_prompt_service.get_by_id(system_prompt_id)
         if not prompt_data:
             raise KeyError(
@@ -72,30 +106,48 @@ class ChatService:
             "image_refs": [],
             "image_base64_map": {},
         }
+        return PreparedChat(
+            inputs=inputs,
+            collections=resolved_collections,
+            document_ids=resolved_document_ids,
+            workspace_id=resolved_workspace_id,
+        )
+
+    async def chat(
+        self,
+        *,
+        question: str,
+        system_prompt_id: str,
+        history: list[tuple[str, str]],
+        workspace_id: str | None = None,
+        document_ids: list[str] | None = None,
+        collections: list[str] | None = None,
+    ) -> ChatResult:
+        prepared = self.prepare_chat(
+            question=question,
+            system_prompt_id=system_prompt_id,
+            history=history,
+            workspace_id=workspace_id,
+            document_ids=document_ids,
+            collections=collections,
+        )
 
         from app.bot.graph import app as langgraph_app
 
-        final_state = await langgraph_app.ainvoke(inputs)
+        final_state = await langgraph_app.ainvoke(prepared.inputs)
+        return _result_from_state(final_state, prepared)
 
-        selected_ids = final_state.get("selected_image_ids", [])
-        image_data_map = final_state.get("image_base64_map", {})
-        images = [image_data_map[img_id] for img_id in selected_ids if img_id in image_data_map]
-        final_retrieval = final_state.get("retrieval_result")
-        source_document_ids = _extract_source_document_ids(
-            final_retrieval,
-            fallback=resolved_document_ids,
-        )
+    async def stream_prepared_chat(
+        self, prepared: PreparedChat
+    ) -> AsyncIterator[tuple[str, str | ChatResult]]:
+        """Yield ("delta", text) as the answer is generated, then ("result", ChatResult)."""
+        from app.bot.streaming import stream_chat_graph
 
-        return ChatResult(
-            answer=final_state.get(
-                "generation",
-                "Xin lỗi, đã có lỗi xảy ra và tôi không thể tạo câu trả lời.",
-            ),
-            images=images,
-            source_collections=resolved_collections,
-            source_document_ids=source_document_ids,
-            workspace_id=final_state.get("workspace_id") or resolved_workspace_id,
-        )
+        async for event in stream_chat_graph(prepared.inputs):
+            if "delta" in event:
+                yield "delta", event["delta"]
+            elif "final_state" in event:
+                yield "result", _result_from_state(event["final_state"], prepared)
 
     def _resolve_target_collections(
         self,

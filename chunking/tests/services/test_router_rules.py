@@ -1,0 +1,47 @@
+"""ROUTER_MODE=rules: in-scope questions must reach retrieval; only small talk goes to general."""
+import asyncio
+
+import pytest
+
+from app.bot import nodes
+from app.bot.nodes import rule_route
+
+
+@pytest.mark.parametrize("question", [
+    "Thời gian thử việc tối đa là bao lâu?",          # the LLM router sent this to "general"
+    "Kết hôn thì được nghỉ mấy ngày?",
+    "Chào bạn, cho tôi hỏi người lao động được nghỉ phép năm bao nhiêu ngày?",
+    "Giá vàng hôm nay là bao nhiêu?",                  # retrieval finds nothing, prompt refuses
+])
+def test_questions_go_to_rag(question):
+    assert rule_route(question) == "rag"
+
+
+@pytest.mark.parametrize("question", ["Xin chào", "chào bạn!", "Cảm ơn nhé", "Bạn là ai?", "tạm biệt"])
+def test_small_talk_goes_to_general(question):
+    assert rule_route(question) == "general"
+
+
+def test_image_requests():
+    assert rule_route("Cho tôi xem sơ đồ thoát hiểm") == "rag_with_images"
+
+
+def test_rules_mode_makes_no_llm_call(monkeypatch):
+    class S:
+        ROUTER_MODE = "rules"
+
+    async def no_llm(*_a, **_k):
+        raise AssertionError("router must not call the LLM in rules mode")
+
+    monkeypatch.setattr(nodes, "get_settings", lambda: S())
+    monkeypatch.setattr(nodes, "generate_llm_response_async", no_llm)
+    state = {"question": "Thời gian thử việc tối đa là bao lâu?", "collections": ["c1"]}
+    assert asyncio.run(nodes.route_question(state)) == {"route_decision": "rag"}
+
+
+def test_text_route_prompt_does_not_ask_for_image_directive():
+    state = {"history": [], "context": "Điều 115. Nghỉ việc riêng ...", "question": "Kết hôn nghỉ mấy ngày?",
+             "system_prompt": "", "route_decision": "rag"}
+    assert "chỉ thị hiển thị ảnh" not in nodes.build_rag_prompt(state)
+    state["route_decision"] = "rag_with_images"
+    assert "chỉ thị hiển thị ảnh" in nodes.build_rag_prompt(state)

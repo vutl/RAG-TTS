@@ -133,7 +133,7 @@ class ChatRequest(BaseModel):
     collections: Optional[Union[str, List[str]]] = Field(
         None,
         description="Low-level override theo collection name. Chỉ giữ lại để tương thích ngược, không phải input khuyến nghị.",
-        example=["micco"],
+        example=["my_workspace"],
         deprecated=True,
     )
     system_prompt_id: Optional[str] = Field("rag_answer", description="ID của system prompt cần sử dụng. Mặc định là 'rag_answer'.", example="rag_answer")

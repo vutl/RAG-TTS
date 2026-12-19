@@ -27,3 +27,4 @@ pyvi
 openai
 ijson
 docling
+python-multipart
