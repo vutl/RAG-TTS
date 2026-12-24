@@ -11,7 +11,7 @@
     <header class="topbar">
       <div>
         <h1>Vietnamese voice assistant</h1>
-        <p class="pipeline">Silero VAD → Zipformer streaming ASR → RAG (Qdrant + local LLM) → VieNeu TTS, one WebSocket</p>
+        <p class="pipeline">Silero VAD → Zipformer ASR (partials while you speak) → hybrid RAG + local LLM → VieNeu TTS, one WebSocket</p>
       </div>
       <nav class="nav">
         <a href="/ui/live" aria-current="page">Live voice</a>
@@ -23,8 +23,10 @@
       <div class="col">
         <section class="panel">
           <h2>Session</h2>
-          <label for="workspace_id">Workspace ID</label>
-          <input id="workspace_id" type="text" value="{{ default_workspace_id }}" />
+          <label for="workspace_id">Documents (RAG workspace)</label>
+          <select id="workspace_id" data-default="{{ default_workspace_id }}">
+            <option value="{{ default_workspace_id }}">{{ default_workspace_id }}</option>
+          </select>
           <label for="voice_id">Voice ID</label>
           <select id="voice_id"><option value="">loading voices…</option></select>
           <label class="check"><input id="barge_in" type="checkbox" checked /> Barge-in</label>
@@ -59,5 +61,6 @@
   <script>window.API_PREFIX = "{{ api_prefix }}";</script>
   <script src="/static/live.js?v={{ static_version }}"></script>
   <script src="/static/voices.js?v={{ static_version }}"></script>
+  <script src="/static/workspaces.js?v={{ static_version }}"></script>
 </body>
 </html>

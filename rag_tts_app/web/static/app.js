@@ -12,15 +12,12 @@ const ttsFilePath = document.getElementById("tts-file-path");
 const recordBtn = document.getElementById("record-btn");
 const stopBtn = document.getElementById("stop-btn");
 const recordState = document.getElementById("record-state");
-const workspaceInput = document.getElementById("workspace_id");
-const workspaceOptions = document.getElementById("workspace-options");
-const refreshWorkspacesBtn = document.getElementById("refresh-workspaces");
+const workspaceSelect = document.getElementById("workspace_id");
 
 let mediaRecorder = null;
 let recordingChunks = [];
 let recordedBlob = null;
 let recordedBlobName = "";
-let validWorkspaceIds = [];
 let streamingAudioContext = null;
 let streamingAudioNextStartTime = 0;
 let streamingAudioSources = [];
@@ -210,60 +207,18 @@ function toWebOutputUrl(outputPath) {
   return outputPath;
 }
 
-async function refreshWorkspaces() {
-  if (!workspaceOptions) {
-    return;
-  }
-  workspaceOptions.innerHTML = "";
-  try {
-    const resp = await fetch(`${window.API_PREFIX}/rag/workspaces`);
-    const data = await resp.json();
-    if (!resp.ok) {
-      throw new Error(data.detail || "Failed to load workspaces");
-    }
-    if (Array.isArray(data)) {
-      validWorkspaceIds = [];
-      data.forEach((ws) => {
-        const id = ws.workspace_id || ws.id || "";
-        if (!id) {
-          return;
-        }
-        validWorkspaceIds.push(id);
-        const option = document.createElement("option");
-        option.value = id;
-        option.label = ws.name ? `${ws.name} (${id})` : id;
-        workspaceOptions.appendChild(option);
-      });
-      if (!workspaceInput.value && data.length > 0) {
-        workspaceInput.value = data[0].workspace_id || data[0].id || "";
-      }
-    }
-  } catch (err) {
-    validWorkspaceIds = [];
-    resultBox.textContent = `Workspace list warning: ${String(err)}`;
-  }
-}
+// Latency table (/ui): server timings, in ms. Step names come from `timing` events.
+const LATENCY_STEPS = {
+  rag_first_delta: "lat_rag",
+  e2e_first_tts_chunk: "lat_audio",
+  rag_done: "lat_text",
+  tts_done: "lat_tts",
+};
 
-function resolveWorkspaceId(rawValue) {
-  const value = (rawValue || "").trim();
-  if (!validWorkspaceIds.length) {
-    return value || null;
-  }
-  if (!value) {
-    workspaceInput.value = validWorkspaceIds[0];
-    return validWorkspaceIds[0];
-  }
-  if (validWorkspaceIds.includes(value)) {
-    return value;
-  }
-  workspaceInput.value = validWorkspaceIds[0];
-  return validWorkspaceIds[0];
-}
-
-if (refreshWorkspacesBtn) {
-  refreshWorkspacesBtn.addEventListener("click", () => {
-    refreshWorkspaces();
-  });
+function setLatency(id, ms) {
+  const cell = document.getElementById(id);
+  if (!cell) return;
+  cell.textContent = typeof ms === "number" ? (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`) : "–";
 }
 
 function getSelectedAudioFile() {
@@ -343,7 +298,6 @@ if (stopBtn) {
 }
 
 if (form) {
-  refreshWorkspaces();
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     submitBtn.disabled = true;
@@ -355,6 +309,7 @@ if (form) {
     ttsFilePath.textContent = "N/A";
     ttsAudio.src = "";
     resetStreamingAudio();
+    Object.values(LATENCY_STEPS).concat("lat_asr").forEach((id) => setLatency(id, null));
 
     const audio = getSelectedAudioFile();
     console.log("Selected audio:", audio);
@@ -366,7 +321,7 @@ if (form) {
     }
 
     console.log("Audio file:", audio.name, "size:", audio.size);
-    const workspaceId = resolveWorkspaceId(document.getElementById("workspace_id").value);
+    const workspaceId = (workspaceSelect?.value || "").trim() || null;
     const systemPromptId = document.getElementById("system_prompt_id").value || null;
     const voiceId = document.getElementById("voice_id").value || null;
 
@@ -435,6 +390,7 @@ if (form) {
 
             if (eventName === "asr_done") {
               console.log("asr_done event:", data);
+              setLatency("lat_asr", data.timings?.asr_ms);
               asrText.value = data.transcript || "";
               asrFilePath.textContent = data.transcript_path || "N/A";
               aggregatedData.asr = data;
@@ -483,6 +439,8 @@ if (form) {
               }
             } else if (eventName === "timing") {
               aggregatedData.timings[data.step] = data.ms;
+              const latencyCell = LATENCY_STEPS[data.step];
+              if (latencyCell) setLatency(latencyCell, data.ms);
             } else if (eventName === "done") {
               ragText.value = data.answer || "";
               aggregatedData.rag.answer = data.answer || "";

@@ -36,6 +36,10 @@
   let ws, micCtx, micStream, node, playCtx;
   let playing = [];      // scheduled AudioBufferSourceNodes (for barge-in)
   let nextTime = 0;
+  // TTS audio arrives as many short pieces. decodeAudioData is async, so pieces are decoded
+  // one after another (playChain) or a short piece could be scheduled before a longer one.
+  let playChain = Promise.resolve();
+  let playGen = 0;       // bumped on barge-in / new turn: pending pieces of the old turn are dropped
   let activeTurn = null;
   let botEl = null;
 
@@ -47,13 +51,21 @@
   const ms = (v) => (v == null ? "–" : `${Math.round(v)} ms`);
 
   function stopPlayback() {
+    playGen += 1;
     for (const s of playing) { try { s.stop(); } catch (_) {} }
     playing = []; nextTime = 0;
   }
 
-  async function playChunk(b64) {
+  function queueChunk(b64) {
+    const gen = playGen;
+    playChain = playChain.then(() => playChunk(b64, gen)).catch((e) => console.warn("playback:", e));
+  }
+
+  async function playChunk(b64, gen) {
+    if (gen !== playGen) return;
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const buf = await playCtx.decodeAudioData(bytes.buffer);
+    if (gen !== playGen) return;
     const src = playCtx.createBufferSource();
     src.buffer = buf; src.connect(playCtx.destination);
     const at = Math.max(playCtx.currentTime + 0.02, nextTime);
@@ -74,7 +86,7 @@
         break;
       case "turn_start": activeTurn = m.turn_id; botEl = log("bot", "…"); stopPlayback(); break;
       case "rag_delta": if (m.turn_id === activeTurn && botEl) botEl.textContent = m.answer_so_far; break;
-      case "tts_chunk": if (m.turn_id === activeTurn) playChunk(m.audio_b64); break;
+      case "tts_chunk": if (m.turn_id === activeTurn) queueChunk(m.audio_b64); break;
       case "timing":
         if (m.step === "e2e_first_tts_chunk") $("m_e2e").textContent = ms(m.ms);
         if (m.step === "rag_first_delta") $("m_rag").textContent = ms(m.ms);

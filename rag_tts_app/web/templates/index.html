@@ -11,7 +11,7 @@
     <header class="topbar">
       <div>
         <h1>Vietnamese voice assistant</h1>
-        <p class="pipeline">One request: audio → Zipformer ASR → RAG → VieNeu TTS</p>
+        <p class="pipeline">One request: audio → Zipformer ASR → hybrid RAG + local LLM → VieNeu TTS, played while it is generated</p>
       </div>
       <nav class="nav">
         <a href="/ui/live">Live voice</a>
@@ -33,13 +33,10 @@
           </div>
           <audio id="input-audio" controls></audio>
 
-          <label for="workspace_id">Workspace ID</label>
-          <div class="workspace-row">
-            <input id="workspace_id" type="text" value="{{ default_workspace_id }}" placeholder="ws_xxx" list="workspace-options" />
-            <button id="refresh-workspaces" type="button">Refresh</button>
-          </div>
-          <datalist id="workspace-options"></datalist>
-          <div class="path-row">Pick a workspace from the list to avoid a 400 from the RAG service.</div>
+          <label for="workspace_id">Documents (RAG workspace)</label>
+          <select id="workspace_id" data-default="{{ default_workspace_id }}">
+            <option value="{{ default_workspace_id }}">{{ default_workspace_id }}</option>
+          </select>
 
           <label for="system_prompt_id">System prompt ID</label>
           <input id="system_prompt_id" type="text" value="t2s" />
@@ -64,6 +61,14 @@
         <label for="rag-text">RAG answer</label>
         <textarea id="rag-text" rows="8" readonly></textarea>
 
+        <table class="metrics latency">
+          <tr><td>ASR decode</td><td id="lat_asr">–</td></tr>
+          <tr><td>first LLM token (after ASR)</td><td id="lat_rag">–</td></tr>
+          <tr><td><strong>first audio</strong> (from upload received)</td><td id="lat_audio">–</td></tr>
+          <tr><td>answer text complete</td><td id="lat_text">–</td></tr>
+          <tr><td>all audio synthesized</td><td id="lat_tts">–</td></tr>
+        </table>
+
         <label for="tts-audio">TTS output</label>
         <audio id="tts-audio" controls></audio>
         <div class="path-row">Audio file: <span id="tts-file-path">N/A</span></div>
@@ -82,5 +87,6 @@
   </script>
   <script src="/static/app.js?v={{ static_version }}"></script>
   <script src="/static/voices.js?v={{ static_version }}"></script>
+  <script src="/static/workspaces.js?v={{ static_version }}"></script>
 </body>
 </html>
