@@ -234,7 +234,8 @@ RAG_TTS_RAG_READ_TIMEOUT=40
 RAG_TTS_ASR_MODEL=zipformer
 RAG_TTS_ASR_REPO_ID=hynt/Zipformer-30M-RNNT-6000h
 RAG_TTS_ASR_WEIGHTS_DIR=rag_tts_app/resources/weights/zipformer
-RAG_TTS_ASR_NUM_THREADS=4
+RAG_TTS_ASR_NUM_THREADS=1            # more threads spin ~1 s after each decode and slow the RAG embedder
+RAG_TTS_STREAM_TTS=1                 # play each TTS piece as it is generated (0 = whole segment)
 RAG_TTS_PRELOAD_ASR=1
 RAG_TTS_PRELOAD_TTS=1                # 0 = start without VieNeu-TTS (ASR only)
 

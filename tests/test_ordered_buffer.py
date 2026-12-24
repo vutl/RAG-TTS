@@ -1,6 +1,6 @@
 import pytest
 
-from rag_tts_app.services.ordered_buffer import OrderedResultBuffer
+from rag_tts_app.services.ordered_buffer import OrderedResultBuffer, OrderedStreamBuffer
 
 
 def test_in_order_passes_through():
@@ -24,3 +24,29 @@ def test_duplicate_or_stale_is_rejected():
     buf.push(0, "a")
     with pytest.raises(ValueError):
         buf.push(0, "again")
+
+
+def test_stream_pieces_of_current_segment_pass_through():
+    buf = OrderedStreamBuffer()
+    assert buf.push(0, "a0") == ["a0"]
+    assert buf.push(1, "b0") == []          # segment 1 waits for segment 0
+    assert buf.push(0, "a1") == ["a1"]
+    assert buf.close(0) == ["b0"]           # segment 1 becomes current: its held piece goes out
+    assert buf.push(1, "b1") == ["b1"]
+
+
+def test_stream_releases_closed_later_segments_in_order():
+    buf = OrderedStreamBuffer()
+    buf.push(2, "c0"); buf.close(2)
+    buf.push(1, "b0"); buf.close(1)
+    assert buf.pending_count == 2
+    assert buf.push(0, "a0") == ["a0"]
+    assert buf.close(0) == ["b0", "c0"]
+    assert buf.next_expected == 3 and buf.pending_count == 0
+
+
+def test_stream_rejects_items_after_close():
+    buf = OrderedStreamBuffer()
+    buf.close(0)
+    with pytest.raises(ValueError):
+        buf.push(0, "late")

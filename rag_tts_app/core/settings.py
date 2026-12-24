@@ -35,7 +35,10 @@ class Settings:
     asr_model: str = "zipformer"
     asr_repo_id: str = "hynt/Zipformer-30M-RNNT-6000h"
     asr_weights_dir: Path = _DEFAULT_ASR_WEIGHTS_DIR
-    asr_num_threads: int = 4
+    # 1, not 4: after each decode ONNX Runtime's worker threads spin-wait for ~1 s (2.5 cores busy
+    # after a 41 ms decode). That spin lands exactly when the RAG service embeds the question on
+    # CPU and slowed it 0.15 s -> 0.9 s. One thread: decode 41 -> 62 ms, no spin.
+    asr_num_threads: int = 1
     asr_hotwords_file: Path | None = None            # domain terms -> beam search + biasing
     asr_hotwords_score: float = 2.0
     asr_max_active_paths: int = 32
@@ -47,6 +50,9 @@ class Settings:
     stream_segment_idle_ms: int = 700
     stream_first_segment_min_chars: int = 12
     stream_first_segment_max_chars: int = 80
+    # Send each segment's audio in short pieces as VieNeu generates them (infer_stream) instead of
+    # after the whole segment (infer). On CPU: first audio of a segment 0.15 s instead of 1.3-1.4 s.
+    tts_stream_pieces: bool = True
     rag_stream_read_timeout: int = 40
     tts_workers: int = 1
     # --- streaming ASR (WebSocket) ---
@@ -92,7 +98,7 @@ def get_settings() -> Settings:
         asr_model=os.getenv("RAG_TTS_ASR_MODEL", "zipformer"),
         asr_repo_id=os.getenv("RAG_TTS_ASR_REPO_ID", "hynt/Zipformer-30M-RNNT-6000h"),
         asr_weights_dir=asr_weights_dir,
-        asr_num_threads=int(os.getenv("RAG_TTS_ASR_NUM_THREADS", "4")),
+        asr_num_threads=int(os.getenv("RAG_TTS_ASR_NUM_THREADS", "1")),
         asr_hotwords_file=(
             _resolve_path(hotwords, base=_REPO_ROOT)
             if (hotwords := os.getenv("RAG_TTS_ASR_HOTWORDS_FILE", "").strip())
@@ -112,6 +118,7 @@ def get_settings() -> Settings:
         stream_segment_idle_ms=int(os.getenv("RAG_TTS_SEGMENT_IDLE_MS", "700")),
         stream_first_segment_min_chars=int(os.getenv("RAG_TTS_FIRST_SEGMENT_MIN_CHARS", "12")),
         stream_first_segment_max_chars=int(os.getenv("RAG_TTS_FIRST_SEGMENT_MAX_CHARS", "80")),
+        tts_stream_pieces=os.getenv("RAG_TTS_STREAM_TTS", "1").strip().lower() not in {"0", "false", "no", "off"},
         rag_stream_read_timeout=int(os.getenv("RAG_TTS_RAG_READ_TIMEOUT", "40")),
         tts_workers=int(os.getenv("RAG_TTS_WORKERS", "1")),
         streaming_asr_backend=os.getenv("RAG_TTS_STREAMING_ASR_BACKEND", "vad_offline").strip().lower(),

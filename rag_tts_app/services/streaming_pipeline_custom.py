@@ -4,8 +4,10 @@ Threads (all daemon, all owned by one request):
 
     rag_worker        reads RAG SSE deltas, feeds StreamingTextAggregator,
                       puts Segment objects on ``segment_q`` (bounded, back-pressure)
-    tts_worker x N    take segments, synthesize, put (segment_id, events) on ``result_q``
-    coordinator       OrderedResultBuffer: releases results strictly in segment order
+    tts_worker x N    take segments, synthesize, put each audio piece on ``result_q`` as it is
+                      generated (infer_stream), then close the segment
+    coordinator       OrderedStreamBuffer: pieces of the current segment pass through at once,
+                      later segments are held, so audio is still released in segment order
     generator (main)  drains ``event_q`` and yields SSE frames to the client
 
 Clocks:
@@ -21,13 +23,13 @@ import logging
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 import requests
 from fastapi.responses import StreamingResponse
 
 from rag_tts_app.core.settings import Settings
-from rag_tts_app.services.ordered_buffer import OrderedResultBuffer
+from rag_tts_app.services.ordered_buffer import OrderedStreamBuffer
 from rag_tts_app.services.rag_stream_client import RagStreamClient
 from rag_tts_app.services.rag_tts_service import RagTtsService
 from rag_tts_app.services.streaming_pipeline_common import audio_to_wav_b64, sse
@@ -86,7 +88,10 @@ def iter_pipeline_events(*, service: RagTtsService, settings: Settings, context:
 
     worker_count = max(1, min(int(context.tts_workers or 1), _MAX_WORKERS))
     segment_q: queue.Queue[Segment | None] = queue.Queue(maxsize=16)
-    result_q: queue.Queue[tuple[int, list[Event]] | None] = queue.Queue()
+    # ("item", segment_id, event) for each event of a segment, ("close", segment_id, None) after its
+    # last one, None when a worker exits.
+    result_q: queue.Queue[tuple[str, int, Event | None] | None] = queue.Queue()
+    stream_pieces = bool(getattr(settings, "tts_stream_pieces", True)) and hasattr(runtime.tts, "infer_stream")
     event_q: queue.Queue[Event] = queue.Queue()
     stop_flag = threading.Event()
 
@@ -187,58 +192,74 @@ def iter_pipeline_events(*, service: RagTtsService, settings: Settings, context:
                     continue
                 if item is None:
                     break
-                result_q.put((item.segment_id, _synthesize_segment(item, worker_id)))
+                for event in _synthesize_segment(item, worker_id):
+                    result_q.put(("item", item.segment_id, event))
+                result_q.put(("close", item.segment_id, None))
         finally:
             result_q.put(None)
 
-    def _synthesize_segment(item: Segment, worker_id: int) -> list[Event]:
+    def _synthesize_segment(item: Segment, worker_id: int) -> Iterator[Event]:
         seg_t0 = time.perf_counter()
+        sample_rate = runtime.tts.sample_rate
+        kwargs = dict(text=item.text, voice=voice_data, max_chars=context.max_chars, temperature=context.temperature)
+        method = "infer_stream" if stream_pieces else "infer_segment"
+        pieces = None
+        emitted = 0
+        total_samples = 0
+        first_piece_ms = None
         try:
-            audio = runtime.tts.infer(
-                text=item.text,
-                voice=voice_data,
-                max_chars=context.max_chars,
-                temperature=context.temperature,
-            )
+            pieces = runtime.tts.infer_stream(**kwargs) if stream_pieces else iter([runtime.tts.infer(**kwargs)])
+            for audio in pieces:
+                if stop_flag.is_set():  # barge-in or client gone: stop generating
+                    break
+                n_samples = int(len(audio))
+                if n_samples == 0:
+                    continue
+                if first_piece_ms is None:
+                    first_piece_ms = (time.perf_counter() - seg_t0) * 1000.0
+                total_samples += n_samples
+                yield (
+                    "tts_chunk",
+                    {
+                        "segment_id": item.segment_id,
+                        "chunk_index": emitted,
+                        "sample_rate": sample_rate,
+                        "audio_samples": n_samples,
+                        "audio_duration": n_samples / sample_rate if sample_rate else None,
+                        "audio_b64": audio_to_wav_b64(audio, sample_rate=sample_rate),
+                        "voice_id": voice_id,
+                        "synth_method": method,
+                        "worker_id": worker_id,
+                    },
+                )
+                emitted += 1
         except Exception as exc:  # noqa: BLE001 - one bad segment must not kill the stream
-            return [("error", {"stage": "tts", "segment_id": item.segment_id, "message": str(exc), "worker_id": worker_id})]
+            yield ("error", {"stage": "tts", "segment_id": item.segment_id, "message": str(exc), "worker_id": worker_id})
+            return
+        finally:
+            close = getattr(pieces, "close", None)
+            if close is not None:
+                close()  # an abandoned VieNeu stream cancels its remaining frames
 
         synth_ms = (time.perf_counter() - seg_t0) * 1000.0
-        sample_rate = runtime.tts.sample_rate
-        n_samples = int(len(audio))
-        audio_s = n_samples / sample_rate if sample_rate else None
-        return [
-            (
-                "tts_chunk",
-                {
-                    "segment_id": item.segment_id,
-                    "chunk_index": 0,
-                    "sample_rate": sample_rate,
-                    "audio_samples": n_samples,
-                    "audio_duration": audio_s,
-                    "audio_b64": audio_to_wav_b64(audio, sample_rate=sample_rate),
-                    "voice_id": voice_id,
-                    "synth_method": "infer_segment",
-                    "worker_id": worker_id,
-                },
-            ),
-            (
-                "tts_segment_done",
-                {
-                    "segment_id": item.segment_id,
-                    "duration_ms": synth_ms,
-                    # TTS real-time factor for this segment: < 1 means faster than playback.
-                    "rtf": (synth_ms / 1000.0) / audio_s if audio_s else None,
-                    "text_chars": len(item.text),
-                    "emitted_chunks": 1,
-                    "worker_id": worker_id,
-                },
-            ),
-        ]
+        audio_s = total_samples / sample_rate if sample_rate else None
+        yield (
+            "tts_segment_done",
+            {
+                "segment_id": item.segment_id,
+                "duration_ms": synth_ms,
+                "first_piece_ms": first_piece_ms,
+                # TTS real-time factor for this segment: < 1 means faster than playback.
+                "rtf": (synth_ms / 1000.0) / audio_s if audio_s else None,
+                "text_chars": len(item.text),
+                "emitted_chunks": emitted,
+                "worker_id": worker_id,
+            },
+        )
 
     # --- 4. Ordering coordinator -------------------------------------------
     def coordinator() -> None:
-        buffer: OrderedResultBuffer[list[Event]] = OrderedResultBuffer()
+        buffer: OrderedStreamBuffer[Event] = OrderedStreamBuffer()
         finished_workers = 0
         while not stop_flag.is_set() and finished_workers < worker_count:
             try:
@@ -248,18 +269,18 @@ def iter_pipeline_events(*, service: RagTtsService, settings: Settings, context:
             if result is None:
                 finished_workers += 1
                 continue
-            segment_id, events = result
-            for ordered_events in buffer.push(segment_id, events):
-                for name, data in ordered_events:
-                    if name == "tts_chunk":
-                        with lock:
-                            counters["tts_chunks_emitted"] += 1
-                        mark("first_tts_chunk", since(t0))
-                        mark("e2e_first_tts_chunk", since(request_t0))
-                    elif name == "tts_segment_done":
-                        with lock:
-                            counters["tts_segments_done"] += 1
-                    event_q.put((name, data))
+            kind, segment_id, event = result
+            released = buffer.push(segment_id, event) if kind == "item" else buffer.close(segment_id)
+            for name, data in released:
+                if name == "tts_chunk":
+                    with lock:
+                        counters["tts_chunks_emitted"] += 1
+                    mark("first_tts_chunk", since(t0))
+                    mark("e2e_first_tts_chunk", since(request_t0))
+                elif name == "tts_segment_done":
+                    with lock:
+                        counters["tts_segments_done"] += 1
+                event_q.put((name, data))
         if buffer.pending_count:
             logger.warning("coordinator exited with %d out-of-order results pending", buffer.pending_count)
         mark("tts_done", since(t0))
