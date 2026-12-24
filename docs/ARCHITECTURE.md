@@ -21,14 +21,14 @@ flowchart LR
         ASR["ASR<br/>Zipformer RNN-T 30M<br/>int8 ONNX, sherpa-onnx, CPU"]
         AGG["StreamingTextAggregator<br/>tokens → speakable segments"]
         Q[("segment queue<br/>bounded, 16")]
-        TTS["TTS worker pool (N)<br/>VieNeu-TTS on GPU"]
-        ORD["OrderedResultBuffer<br/>re-sequence by segment_id"]
+        TTS["TTS worker pool (N)<br/>VieNeu-TTS, streams ~0.3 s pieces"]
+        ORD["OrderedStreamBuffer<br/>pieces in segment order"]
         SSE["SSE emitter"]
     end
 
     subgraph RAG["RAG service (separate, team-built)"]
         RET["hybrid retrieval<br/>BM25 + dense, RRF, reranker"]
-        LLM["LLM via vLLM<br/>streams tokens"]
+        LLM["LLM (vLLM or Ollama)<br/>streams tokens"]
     end
 
     UP --> ASR -->|transcript| RAG
@@ -38,10 +38,10 @@ flowchart LR
 
 | Component | Model / tech | Where it runs | Why this choice |
 |---|---|---|---|
-| ASR | `hynt/Zipformer-30M-RNNT-6000h`: Zipformer encoder + pruned RNN-Transducer, ~30M params, trained on ~6,000 h of Vietnamese; int8 ONNX through `sherpa-onnx` `OfflineRecognizer` | **CPU**, 4 threads | Small enough to run on CPU (RTF is reported per request in `asr_done`), which keeps the GPU free for the LLM and TTS. A transducer has an internal label-dependent predictor, so it does not need an external LM the way CTC does. |
-| RAG | separate service: `/chat?stream=true` | GPU (vLLM) | Owned by the RAG team; this repo is a client. |
+| ASR | `hynt/Zipformer-30M-RNNT-6000h`: Zipformer encoder + pruned RNN-Transducer, ~30M params, trained on ~6,000 h of Vietnamese; int8 ONNX through `sherpa-onnx` `OfflineRecognizer` | **CPU**, 1 thread | Small enough to run on CPU (RTF is reported per request in `asr_done`), which keeps the GPU free for the LLM. One thread, not four: after each decode ONNX Runtime's worker threads spin-wait for about a second, which slowed the RAG service's CPU embedder 6x (§8). A transducer has an internal label-dependent predictor, so it does not need an external LM the way CTC does. |
+| RAG | separate service: `/chat?stream=true` (bundled in `chunking/`) | LLM on GPU (vLLM at ATIN, Ollama in the local demo); embedder on CPU | Owned by the RAG team; this repo is a client. |
 | Segmenter | `StreamingTextAggregator` | CPU | TTS needs whole phrases: too short sounds choppy, too long delays the first audio. |
-| TTS | VieNeu-TTS: LM backbone (`pnnbao-ump/VieNeu-TTS`) generates neural-codec tokens; `neuphonic/distill-neucodec` decodes them to 24 kHz audio. Preset voices are cached. | **GPU** (falls back to CPU "turbo" mode on CUDA OOM) | Natural Vietnamese prosody, but autoregressive, so it is slow per character. That is the bottleneck this design works around. |
+| TTS | VieNeu-TTS. Default `RAG_TTS_MODE=auto` = **v3turbo** (PyTorch on GPU, ONNX on CPU; 48 kHz; `infer_stream()` yields ~0.3 s pieces). `RAG_TTS_MODE=fast` = the ATIN engine: LM backbone (`pnnbao-ump/VieNeu-TTS`) on LMDeploy generates neural-codec tokens, `neuphonic/distill-neucodec` decodes them. Preset voices are cached. | v3turbo on **CPU** in the 8 GB demo (RTF ≈ 0.3; the GPU is left to the 7B LLM). GPU when there is room. | Natural Vietnamese prosody, but autoregressive, so it is slow per character. That is the bottleneck this design works around. |
 | Transport | Server-Sent Events | — | One-way server → browser stream, works over plain HTTP, easy to debug. (Trade-off: see §6. The real-time mode in §4 uses a WebSocket instead.) |
 
 ---
@@ -73,10 +73,10 @@ sequenceDiagram
         S-->>B: event: rag_segment
     end
     par parallel synthesis
-        W->>O: (k, audio) when done, any order
+        W->>O: (k, piece j) as each ~0.3 s piece is generated
     end
-    O-->>S: release 0,1,2… strictly in order
-    S-->>B: event: tts_chunk (segment k)
+    O-->>S: pieces of the oldest unfinished segment at once; later segments when it closes
+    S-->>B: event: tts_chunk (segment k, chunk_index j)
     Note over B: first audio plays (first_audio_ms / e2e_first_audio_ms)
     S-->>B: event: done {timings, counters}
 ```
@@ -93,8 +93,8 @@ flowchart TB
         T1["tts_worker 0"]
         T2["tts_worker 1"]
         TN["tts_worker N-1"]
-        RQ[("result_q<br/>(segment_id, events)")]
-        CO["coordinator thread<br/>OrderedResultBuffer"]
+        RQ[("result_q<br/>(item | close, segment_id, event)")]
+        CO["coordinator thread<br/>OrderedStreamBuffer"]
         EQ[("event_q")]
         GEN["generator (main)<br/>yields SSE frames"]
     end
@@ -108,9 +108,9 @@ flowchart TB
 
 **Shutdown protocol.** When the RAG stream ends, `rag_worker` puts one `None` per worker on `segment_q`. Each worker exits and puts `None` on `result_q`. The coordinator stops after it has counted N of them. The generator stops once every thread has exited and `event_q` is empty. If the client disconnects, the generator's `finally` sets `stop_flag`, and every blocking `put`/`get` polls that flag every 250 ms, so no thread is left blocked.
 
-**Why ordering is needed.** With N workers, segment 2 (short) can finish before segment 1 (long). The browser schedules audio in arrival order, so without re-sequencing the answer would be spoken out of order. `OrderedResultBuffer` keeps early results and releases the longest in-order run once the missing one arrives. A failed segment still produces an `error` result, so one failure cannot block the sequence.
+**Why ordering is needed.** With N workers, segment 2 (short) can finish before segment 1 (long). The browser schedules audio in arrival order, so without re-sequencing the answer would be spoken out of order. Each worker now streams a segment as pieces (`infer_stream`), so the buffer works per piece: `OrderedStreamBuffer.push(segment_id, event)` passes events of the segment currently being played straight through and holds events of later segments; `close(segment_id)` marks a segment finished and flushes whatever the next segment has already produced. A failed segment still closes, so one failure cannot block the sequence. `RAG_TTS_STREAM_TTS=0` returns to one `infer()` per segment (the older `OrderedResultBuffer` behaviour). In the browser, chunks are decoded one at a time through a promise chain, because `decodeAudioData` is asynchronous and short pieces could otherwise be scheduled out of order.
 
-**Why 2 workers beat 1, and 3+ do not help.** One segment's synthesis does not use the whole machine: autoregressive token generation on the GPU alternates with CPU work (codec decode, WAV encode, base64, Python overhead). A second worker fills those gaps. With 3 or more, workers contend for the same GPU and runtime (the backbone is configured with `memory_util=0.3` and `max_batch_size=4`) and for the GIL, so each segment gets slower and the *first* segment, which is what the user waits for, gets slower too. The structural fix is a single batched TTS server instead of threads sharing one model (see §6).
+**Why 2 workers beat 1, and 3+ do not help** (measured with the GPU engine at ATIN). One segment's synthesis does not use the whole machine: autoregressive token generation on the GPU alternates with CPU work (codec decode, WAV encode, base64, Python overhead). A second worker fills those gaps. With 3 or more, workers contend for the same GPU and runtime (the backbone is configured with `memory_util=0.3` and `max_batch_size=4`) and for the GIL, so each segment gets slower and the *first* segment, which is what the user waits for, gets slower too. The structural fix is a single batched TTS server instead of threads sharing one model (see §6).
 
 ---
 
@@ -256,10 +256,27 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 
 1. **A real streaming Vietnamese Zipformer.** Fine-tune a chunked (causal) Zipformer so the `online` backend has a checkpoint; compare WER and end-of-turn latency with `vad_offline` on the same audio.
 2. **Echo-robust barge-in and a tuned endpointer.** Evaluate false barge-ins and false endpoints on real conversational audio; add a speech-duration gate, then AEC or a TTS-voice rejection gate (§4).
-3. **Sub-segment audio streaming.** Stream codec frames as they are decoded instead of whole-segment WAVs (`chunk_index` > 0).
+3. **More hardware for the remaining ~1-2 s.** The LLM's prefill and first token (0.5-1.5 s for a ~1.5k-token prompt on an RTX 2070) and the CPU embedder are what is left (§8). A larger GPU would let the embedder and TTS move to the GPU and shorten prefill.
 4. **Batched TTS server.** One process that batches segments from all requests, instead of N threads per request sharing one model.
 5. **ASR text for RAG.** Transcripts are lower-case with no punctuation. Add punctuation restoration and inverse text normalization (numbers, dates, English terms) before retrieval.
 6. **Evaluation.** In-domain WER/CER for ASR, and end-to-end task success (was the spoken answer correct?), not only latency.
+
+---
+
+## 8. Latency engineering (measured)
+
+Local demo: RTX 2070 8 GB, i7-12700K, Qwen2.5-7B Q4 on Ollama, bge-m3 embedder on CPU, VieNeu v3turbo on CPU, a public legal document (Labour Code, 229 chunks), spoken questions sent to `/api/pipeline/stt-rag-tts/stream`. "First audio" = request arrival to the first `tts_chunk`.
+
+| Step | First audio | What changed |
+|---|---|---|
+| before | 3.7-6.4 s | the first segment was synthesized in full (`infer`) before any audio |
+| TTS piece streaming | 2.85-4.34 s | `infer_stream`: first piece after 0.14-0.16 s instead of 0.55-1.41 s |
+| 3 context chunks instead of 5 (`TEXT_TOP_K`) | 2.12-2.94 s | prompt 1.3-2.2k -> 0.9-1.5k tokens, prefill -0.2-0.45 s; 11/12 test answers still correct, same as with 5 |
+| ASR 1 thread instead of 4 | **0.92-2.25 s** (6 new questions, no prompt cache) | no ONNX Runtime spin-wait while the RAG service embeds the question |
+
+How the last one was found: the RAG log showed 0.7-0.9 s for the retrieval step inside voice requests, but 0.12-0.36 s for the same questions sent straight to the RAG API. A sampling profiler (py-spy) put the time inside the embedder's forward pass, so the model itself was slow, not waiting. Per-process CPU sampling showed this server at ~400% CPU for ~0.9 s right after a 37 ms ASR decode, while all its Python threads were idle: native threads. A standalone test confirmed it: after one 41 ms decode with 4 threads, the process burns 2.5 cores for the next second (ONNX Runtime worker threads spin-wait for new work); with 1 thread the decode takes 62 ms and nothing spins. The spin overlapped exactly with the embedding of the question in the other process.
+
+Where the remaining time goes: retrieval 0.05-0.4 s, LLM prefill + first token 0.5-1.5 s, first segment text 0.2-0.5 s, first TTS piece ~0.15 s.
 
 ---
 
@@ -281,3 +298,21 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 | `scripts/stream_asr_client.py` | No measurement of end-of-speech → transcript latency | `scripts/` |
 | `TemplateResponse(request, name, ...)` | `/ui` returned 500 on Starlette ≥ 1.0 (old signature removed) | `api/app.py` |
 | `scripts/fake_rag_server.py` + documented RAG contract; `RAG_TTS_PRELOAD_TTS=0` | The app could only run next to the original RAG service, and could not start at all without VieNeu-TTS | `scripts/`, `core/settings.py`, `README.md` |
+| TTS streams ~0.3 s pieces (`infer_stream`) through `OrderedStreamBuffer`; browser decodes chunks in order | First audio waited for the whole first segment to be synthesized | `services/streaming_pipeline_custom.py`, `services/ordered_buffer.py`, `web/static/live.js` |
+| ASR on 1 thread | ONNX Runtime spin after each decode slowed the RAG embedder 6x (§8) | `core/settings.py` |
+| ASR hotwords: beam search + sherpa-onnx contextual biasing + canonical spelling | Product names in English were heard as Vietnamese syllables | `services/asr_hotwords.py`, `services/asr_zipformer_service.py` |
+| Markdown and image tags stripped before TTS; pronunciation lexicon | TTS read `**`, bullets, table pipes and image ids aloud; unknown all-caps names were spelled letter by letter | `services/speech_text.py` |
+| Voice list API and dropdown | Voice ids had to be typed; a wrong id silently fell back to another voice | `api/routers/tts.py`, `web/static/voices.js` |
+
+## Changes to the bundled RAG service (`chunking/`)
+
+The RAG service is the team's code. These are the changes made while running it locally; each one is behind a setting whose code default keeps the original behaviour, unless it was a plain bug.
+
+| Change | Problem it fixes | Setting / where |
+|---|---|---|
+| Real token streaming (`/chat?stream=true` streams LLM deltas) | The stream endpoint ran the whole graph, then split the finished answer into words: first token = full generation time | `app/bot/streaming.py`, `app/core/llm.py` |
+| Reranker modes: `bi_encoder` (original) / `cross_encoder` / `none` | The reranker checkpoint was loaded as a bi-encoder, dropping its scoring head; on the test set it pushed the gold chunk out of the top-5 in 113/154 questions | `RERANKER_MODE`, `RERANKER_MAX_SEQ_LENGTH` |
+| Hybrid retrieval: BM25 (pyvi words) + dense, fused by RRF k=60 | Dense search missed exact rare terms (product names, codes, abbreviations). Test set Hit@1 80.4% -> 88.0%, Hit@5 98.7% -> 100% | `RETRIEVAL_MODE=hybrid`, `app/services/retrieval/lexical_index.py` |
+| Rule router | The LLM router's domain-specific examples sent in-scope questions on other documents to the no-retrieval route, and it cost an LLM call before retrieval | `ROUTER_MODE=rules` |
+| Text-RAG prompt without the image directive; chunks in the prompt configurable | Image instructions leaked into spoken answers; fewer chunks = shorter prefill | `RAG_TEXT_TEMPLATE`, `TEXT_TOP_K` |
+| Legal PDF parsing: chapter/article headings, preamble kept, header/footer bands not cut when no repeated header exists, failed image summaries not indexed, table detection guarded when camelot is missing | A 86-page law came out as 2 chunks; now 229 chunks covering all 219 articles | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |
