@@ -103,6 +103,8 @@ class Settings(BaseSettings):
     # answers from memory without retrieval. "rules": only greetings/small talk go to general,
     # image requests to rag_with_images, everything else to rag; no LLM call.
     ROUTER_MODE: str = "llm"
+    # Chunks put into the text-RAG prompt. Fewer chunks = shorter LLM prefill (first token sooner).
+    TEXT_TOP_K: int = 5
     OCR_PAGE_CONCURRENCY: int = 2
     OCR_MAX_OUTPUT_TOKENS: int = 2048
     TEXT_CHUNK_MAX_CHARS: int = 2200

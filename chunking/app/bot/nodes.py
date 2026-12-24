@@ -125,6 +125,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
         }
 
     retriever_service = get_retriever_service()
+    top_k = max(1, int(get_settings().TEXT_TOP_K))
     retrieval_results = []
     for collection in collections:
         try:
@@ -134,7 +135,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
                 chunk_types=_text_chunk_types(),
                 document_ids=document_ids,
                 initial_k=15,
-                final_k=5,
+                final_k=top_k,
             )
             if retrieval_result.chunks:
                 retrieval_results.append(retrieval_result)
@@ -144,7 +145,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
     combined_result = CONTEXT_BUILDER.merge_results(question, retrieval_results)
     built_context = CONTEXT_BUILDER.build(
         combined_result,
-        max_chunks=5,
+        max_chunks=top_k,
         max_chars=7000,
         include_images=False,
         include_tables=True,

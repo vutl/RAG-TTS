@@ -45,3 +45,27 @@ def test_text_route_prompt_does_not_ask_for_image_directive():
     assert "chỉ thị hiển thị ảnh" not in nodes.build_rag_prompt(state)
     state["route_decision"] = "rag_with_images"
     assert "chỉ thị hiển thị ảnh" in nodes.build_rag_prompt(state)
+
+
+def test_text_top_k_sets_retrieved_and_prompt_chunks(monkeypatch):
+    """TEXT_TOP_K controls both how many chunks are retrieved and how many reach the prompt."""
+    seen = {}
+
+    class S:
+        TEXT_TOP_K = 3
+        TEXT_SEARCH_INCLUDE_IMAGES = False
+
+    class FakeRetriever:
+        async def retrieve(self, **kwargs):
+            seen["final_k"] = kwargs["final_k"]
+            return nodes.RetrievalResult.empty(kwargs["question"])
+
+    def fake_build(result, **kwargs):
+        seen["max_chunks"] = kwargs["max_chunks"]
+        return nodes.ContextBuildResult(text="", citations=[], images=[])
+
+    monkeypatch.setattr(nodes, "get_settings", lambda: S())
+    monkeypatch.setattr(nodes, "get_retriever_service", lambda: FakeRetriever())
+    monkeypatch.setattr(nodes.CONTEXT_BUILDER, "build", fake_build)
+    asyncio.run(nodes.retrieve_text_node({"question": "Kết hôn nghỉ mấy ngày?", "collections": ["c1"]}))
+    assert seen == {"final_k": 3, "max_chunks": 3}
