@@ -4,7 +4,7 @@ import logging
 from app.bot.state import GraphState
 from app.bot.utils import load_prompt
 from app.core.config import get_settings
-from app.core.llm import generate_llm_response_async
+from app.core.llm import LLM_ERROR_MESSAGE, generate_llm_response_async
 from app.core.providers import get_asset_service, get_retriever_service
 from app.domain import ChunkType, RetrievalResult
 from app.retrieval import ContextBuildResult, ContextBuilder
@@ -103,6 +103,50 @@ def rule_route(question: str) -> str:
     return "rag"
 
 
+REWRITE_TEMPLATE = """Dưới đây là lời một người hỏi, được chép lại từ giọng nói. Lời hỏi có thể dài, kể hoàn cảnh, có lời chào hoặc từ bị nghe nhầm.
+Hãy viết lại thành câu hỏi ngắn gọn, rõ ràng, tự đứng được, để tra cứu trong tài liệu.
+
+Quy tắc:
+- Tối đa hai câu hỏi, mỗi câu không quá 30 từ.
+- Giữ các chi tiết quyết định câu trả lời: đối tượng, loại hợp đồng, con số, thời hạn, điều kiện.
+- Giữ đúng hoàn cảnh hiện tại của người hỏi (ví dụ đang mang thai, đang nghỉ ốm, đã ký hợp đồng có thời hạn). Không thêm hoặc đổi tình huống, không thêm năm hay con số không có trong lời hỏi.
+- Nếu người hỏi kể một quy định hay việc làm của công ty và hỏi có đúng không, hãy hỏi tài liệu quy định thế nào về đúng vấn đề đó.
+- Bỏ lời chào, lời cảm ơn, tên người và chi tiết kể chuyện không cần cho câu trả lời.
+- Không trả lời, không giải thích. Chỉ in ra câu hỏi.
+
+Lời hỏi: {question}
+
+Câu hỏi ngắn gọn:"""
+
+
+async def rewrite_long_question(question: str) -> str:
+    """QUERY_REWRITE_MIN_WORDS > 0: a question with at least that many words is rewritten by the
+    LLM into one or two short questions; "" when it is not rewritten (short, disabled, LLM error,
+    or the rewrite is not shorter). Real callers tell a story before asking; the 7B answer model
+    then refused although retrieval had found the right article."""
+    min_words = int(get_settings().QUERY_REWRITE_MIN_WORDS)
+    n_words = len(question.split())
+    if min_words <= 0 or n_words < min_words:
+        return ""
+    rewritten = (await generate_llm_response_async(REWRITE_TEMPLATE.format(question=question), max_tokens=160)).strip()
+    rewritten = rewritten.strip('"“”').strip()
+    if not rewritten or rewritten == LLM_ERROR_MESSAGE or len(rewritten.split()) >= n_words:
+        return ""
+    logger.info("Rewrote a %s-word question: %s", n_words, rewritten)
+    return rewritten
+
+
+def _prompt_question(state: GraphState) -> str:
+    """The question shown to the answer model: the rewritten form (with the original words
+    under it when QUERY_REWRITE_KEEP_ORIGINAL), or the question as asked."""
+    rewritten = state.get("search_question") or ""
+    if not rewritten:
+        return state["question"]
+    if get_settings().QUERY_REWRITE_KEEP_ORIGINAL:
+        return f"{rewritten}\n(Nguyên văn lời hỏi: {state['question']})"
+    return rewritten
+
+
 def _text_chunk_types() -> list[ChunkType]:
     """TEXT+TABLE (original); also IMAGE descriptions when TEXT_SEARCH_INCLUDE_IMAGES is on."""
     types = [ChunkType.TEXT, ChunkType.TABLE]
@@ -126,11 +170,12 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
 
     retriever_service = get_retriever_service()
     top_k = max(1, int(get_settings().TEXT_TOP_K))
+    search_question = await rewrite_long_question(question)
     retrieval_results = []
     for collection in collections:
         try:
             retrieval_result = await retriever_service.retrieve(
-                question=question,
+                question=search_question or question,
                 workspace_collection=collection,
                 chunk_types=_text_chunk_types(),
                 document_ids=document_ids,
@@ -157,6 +202,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
         "citations": built_context.citations,
         "image_refs": built_context.images,
         "image_base64_map": {},
+        "search_question": search_question,
     }
 
 
@@ -237,7 +283,7 @@ def build_rag_prompt(state: GraphState) -> str:
     return state.get("system_prompt", "") + "\n\n" + template.format(
         history=formatted_history if formatted_history else "Không có.",
         context=context if context else "Không có ngữ cảnh nào được tìm thấy.",
-        question=state["question"],
+        question=_prompt_question(state),
     )
 
 

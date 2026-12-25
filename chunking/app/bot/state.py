@@ -5,6 +5,7 @@ from app.domain import Citation, RetrievalResult, RetrievedImage
 
 class GraphState(TypedDict, total=False):
     question: str
+    search_question: str  # rewritten form of a long question (QUERY_REWRITE_MIN_WORDS), or ""
     workspace_id: str
     collections: List[str]
     document_ids: List[str]

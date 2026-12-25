@@ -54,6 +54,7 @@ def test_text_top_k_sets_retrieved_and_prompt_chunks(monkeypatch):
     class S:
         TEXT_TOP_K = 3
         TEXT_SEARCH_INCLUDE_IMAGES = False
+        QUERY_REWRITE_MIN_WORDS = 0
 
     class FakeRetriever:
         async def retrieve(self, **kwargs):

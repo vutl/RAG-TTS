@@ -49,7 +49,7 @@ def generate_llm_response(prompt: str) -> str:
         return "Xin lỗi, đã xảy ra lỗi trong quá trình tạo câu trả lời."
 
 
-async def generate_llm_response_async(prompt: str) -> str:
+async def generate_llm_response_async(prompt: str, max_tokens: int = 8192) -> str:
     """Async LLM call — dùng trong FastAPI routes, không block event loop."""
     logger.info("--- Đang gọi vLLM (async) ---")
     try:
@@ -59,7 +59,7 @@ async def generate_llm_response_async(prompt: str) -> str:
             model=settings.VLLM_MODEL_NAME,
             messages=messages,
             temperature=0.1,
-            max_tokens=8192
+            max_tokens=max_tokens
         )
         return response.choices[0].message.content.strip()
 

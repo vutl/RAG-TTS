@@ -105,6 +105,13 @@ class Settings(BaseSettings):
     ROUTER_MODE: str = "llm"
     # Chunks put into the text-RAG prompt. Fewer chunks = shorter LLM prefill (first token sooner).
     TEXT_TOP_K: int = 5
+    # Long spoken questions (a caller telling a story before asking) are rewritten by the LLM into
+    # one or two short questions, used for retrieval and in the answer prompt. Questions with at
+    # least this many words are rewritten; 0 disables it (original behaviour). One extra LLM call.
+    QUERY_REWRITE_MIN_WORDS: int = 0
+    # Also show the original words in the answer prompt, under the rewritten question. Off: on real
+    # callers' questions the story pulled the 7B model back to refusing (WORKLOG 10.26).
+    QUERY_REWRITE_KEEP_ORIGINAL: bool = False
     OCR_PAGE_CONCURRENCY: int = 2
     OCR_MAX_OUTPUT_TOKENS: int = 2048
     TEXT_CHUNK_MAX_CHARS: int = 2200
