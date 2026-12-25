@@ -32,6 +32,11 @@ class SileroVad:
     An utterance ends after ``min_silence_s`` of non-speech: that hangover is the
     main latency cost of VAD endpointing (too short splits sentences at pauses,
     too long makes the user wait).
+
+    Silero marks speech start late on soft onsets, so ``preroll_s`` of audio before
+    each segment is prepended (never reaching back into the previous segment), as
+    ``EnergyVad`` already does. Measured with Zipformer on FLEURS vi (857 utts): the
+    first word was lost in 51 utterances without pre-roll, 9 with 0.3 s.
     """
 
     def __init__(
@@ -42,6 +47,7 @@ class SileroVad:
         min_silence_s: float = 0.5,
         min_speech_s: float = 0.25,
         max_speech_s: float = 20.0,
+        preroll_s: float = 0.3,
         sample_rate: int = 16000,
     ) -> None:
         import sherpa_onnx
@@ -57,10 +63,28 @@ class SileroVad:
         self._window = cfg.silero_vad.window_size
         self._vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=max(30.0, max_speech_s + 5))
         self._pending = np.zeros(0, dtype=np.float32)
+        self._preroll_n = int(preroll_s * sample_rate)
+        self._hist = np.zeros(0, dtype=np.float32)  # most recent audio given to the model
+        self._hist_end = 0                           # sample index just after _hist
+        self._hist_max = int((max_speech_s + min_silence_s + preroll_s + 10.0) * sample_rate)
+        self._last_end = 0                           # end (sample index) of the last emitted segment
+
+    def _remember(self, samples: np.ndarray) -> None:
+        self._hist = np.concatenate([self._hist, samples])[-self._hist_max :]
+        self._hist_end += len(samples)
+
+    def _with_preroll(self, start: int, samples: np.ndarray) -> SpeechSegment:
+        hist_start = self._hist_end - len(self._hist)
+        lo = max(start - self._preroll_n, self._last_end, hist_start, 0)
+        if lo < start <= self._hist_end:
+            samples = np.concatenate([self._hist[lo - hist_start : start - hist_start], samples])
+            start = lo
+        return SpeechSegment(start / self._sr, samples)
 
     def accept(self, samples: np.ndarray) -> list[SpeechSegment]:
         buf = np.concatenate([self._pending, samples.astype(np.float32, copy=False)])
         n = (len(buf) // self._window) * self._window
+        self._remember(buf[:n])
         for i in range(0, n, self._window):
             self._vad.accept_waveform(buf[i : i + self._window])
         self._pending = buf[n:]
@@ -74,12 +98,14 @@ class SileroVad:
         if not self.in_speech:
             return None
         seg = self._vad.current_segment
-        return SpeechSegment(seg.start / self._sr, np.asarray(seg.samples, dtype=np.float32))
+        return self._with_preroll(seg.start, np.asarray(seg.samples, dtype=np.float32))
 
     def flush(self) -> list[SpeechSegment]:
         if len(self._pending):
             pad = np.zeros(self._window - len(self._pending), dtype=np.float32)
-            self._vad.accept_waveform(np.concatenate([self._pending, pad]))
+            last = np.concatenate([self._pending, pad])
+            self._remember(last)
+            self._vad.accept_waveform(last)
             self._pending = np.zeros(0, dtype=np.float32)
         self._vad.flush()
         return self._drain()
@@ -88,7 +114,9 @@ class SileroVad:
         out = []
         while not self._vad.empty():
             seg = self._vad.front
-            out.append(SpeechSegment(seg.start / self._sr, np.asarray(seg.samples, dtype=np.float32)))
+            samples = np.asarray(seg.samples, dtype=np.float32)
+            out.append(self._with_preroll(seg.start, samples))
+            self._last_end = seg.start + len(samples)
             self._vad.pop()
         return out
 

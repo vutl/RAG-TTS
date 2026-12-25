@@ -72,6 +72,44 @@ def _ffmpeg_decode(audio_bytes: bytes, target_sr: int) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+# The offline Zipformer decodes its whole input at once, so memory grows with length.
+# Measured (int8, 1 thread, peak private memory): 2.0 / 3.6 / 4.7 / 6.8 GB at 30 / 60 / 90 /
+# 120 s of audio (about 50 MB per second); 4-6 min inputs exhausted a 32 GB machine. Uploads are
+# therefore decoded in pieces. On long-form test audio, 30 s pieces cut at the quietest
+# frame matched caption-cue segmentation in WER.
+MAX_DECODE_S = 30.0
+# The encoder's input convolutions need about 0.1 s of audio: shorter input (an empty or
+# header-only upload, a 50 ms tail piece) made ONNX Runtime raise "Invalid input shape".
+# Shorter pieces are zero-padded to this length; empty ones are skipped.
+MIN_DECODE_S = 0.15
+
+
+def split_long_audio(
+    samples: np.ndarray,
+    sample_rate: int = 16000,
+    max_s: float = MAX_DECODE_S,
+    search_s: float = 5.0,
+    frame_s: float = 0.05,
+) -> list[np.ndarray]:
+    """Cut audio longer than ``max_s`` into pieces of at most ``max_s``. Each cut is at the
+    quietest ``frame_s`` frame in the last ``search_s`` of the window (usually a pause
+    between words), so few words are split. Short audio is returned as one piece."""
+    max_n, frame = int(max_s * sample_rate), max(1, int(frame_s * sample_rate))
+    pieces, start = [], 0
+    while len(samples) - start > max_n:
+        lo, hi = start + max(0, int((max_s - search_s) * sample_rate)), start + max_n
+        n = (hi - lo) // frame
+        if n == 0:
+            cut = hi
+        else:
+            energy = (samples[lo : lo + n * frame].astype(np.float64).reshape(n, frame) ** 2).mean(axis=1)
+            cut = lo + int(np.argmin(energy)) * frame + frame // 2
+        pieces.append(samples[start:cut])
+        start = cut
+    pieces.append(samples[start:])
+    return pieces
+
+
 class ZipformerAsrService:
     """Zipformer ASR runtime with local checkpoint cache and warm reuse."""
 
@@ -172,11 +210,7 @@ class ZipformerAsrService:
         load_s = time.perf_counter() - load_t0
 
         decode_t0 = time.perf_counter()
-        # A fresh stream per request: the recognizer is shared, the stream is not.
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, wav_np)
-        self._recognizer.decode_stream(stream)
-        result = stream.result
+        text = self._decode(wav_np, sample_rate)
         decode_s = time.perf_counter() - decode_t0
 
         audio_s = len(wav_np) / float(sample_rate)
@@ -186,21 +220,37 @@ class ZipformerAsrService:
             "decode_s": decode_s,
             "rtf": decode_s / audio_s if audio_s > 0 else 0.0,
         }
-        return self._postprocess(result.text if result else ""), stats
+        return self._postprocess(text), stats
 
     def transcribe_samples(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
         """Decode float32 mono samples already in memory (used by streaming ASR)."""
         self.initialize()
         if self._recognizer is None:
             raise RuntimeError("Zipformer recognizer is not initialized")
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
-        self._recognizer.decode_stream(stream)
-        result = stream.result
-        return self._postprocess(result.text if result else "")
+        return self._postprocess(self._decode(samples.astype(np.float32, copy=False), sample_rate))
+
+    def _decode(self, samples: np.ndarray, sample_rate: int) -> str:
+        """Decode in pieces of at most MAX_DECODE_S (see split_long_audio).
+        A fresh stream per piece: the recognizer is shared, the stream is not."""
+        texts = []
+        min_n = int(MIN_DECODE_S * sample_rate)
+        for piece in split_long_audio(samples, sample_rate):
+            if len(piece) == 0:
+                continue
+            if len(piece) < min_n:
+                piece = np.concatenate([piece, np.zeros(min_n - len(piece), dtype=np.float32)])
+            stream = self._recognizer.create_stream()
+            stream.accept_waveform(sample_rate, piece)
+            self._recognizer.decode_stream(stream)
+            result = stream.result
+            if result and str(result.text).strip():
+                texts.append(str(result.text).strip())
+        return " ".join(texts)
 
     def _postprocess(self, text: str) -> str:
-        text = str(text).strip().lower()
+        # The vocabulary has "<" / ">" pieces; on silence or noise the model outputs "<".
+        # Words without a letter or digit are dropped, so no-speech audio gives "".
+        text = " ".join(w for w in str(text).lower().split() if any(ch.isalnum() for ch in w))
         return apply_canonical(text, self.terms) if self.terms else text
 
     def _resolve_model_dir(self) -> Path:
