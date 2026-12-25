@@ -55,6 +55,12 @@ router = APIRouter(tags=["realtime"])
 SAMPLE_RATE = 16000
 MAX_FRAME_BYTES = SAMPLE_RATE * 2 * 2  # 2 s of audio per frame is plenty
 MAX_HISTORY_TURNS = 6
+# A user who pauses mid-question for longer than the VAD hangover (0.5 s) produces two finals: the
+# first starts a turn, the second barges in on it and was answered on its own ("trước bao nhiêu
+# ngày" -> "not in the documents"). Speech that resumes within this gap after the end of the
+# question of an interrupted or still running turn is treated as the rest of that question.
+# 0 disables; the "start" message may override it ("continuation_gap_s").
+CONTINUATION_GAP_S = 1.5
 
 
 def pcm16_to_float32(payload: bytes) -> np.ndarray:
@@ -178,6 +184,8 @@ class VoiceConversation:
         self._turn_id = 0
         self._task: asyncio.Task | None = None
         self._cancel: threading.Event | None = None
+        self._last_question: tuple[str, float] | None = None  # (question, audio end_s) of the last turn
+        self._last_turn_interrupted = False
 
     @property
     def turn_active(self) -> bool:
@@ -190,11 +198,24 @@ class VoiceConversation:
             # take up to a TTS segment to wind down. start_turn() waits instead.
             await self.cancel_turn(reason="barge_in", wait=False)
         elif ev.type == "final":
-            await self.start_turn(ev.text, speech_end_wall=clock.wall_at(ev.end_s))
+            question = self._continued_question(ev)
+            self._last_question = (question, ev.end_s)
+            await self.start_turn(question, speech_end_wall=clock.wall_at(ev.end_s))
+
+    def _continued_question(self, ev: AsrEvent) -> str:
+        """Prefix the previous question if this final continues it (see CONTINUATION_GAP_S)."""
+        gap_s = float(self.options.get("continuation_gap_s", CONTINUATION_GAP_S))
+        prev = self._last_question
+        if gap_s <= 0 or prev is None or not (self.turn_active or self._last_turn_interrupted):
+            return ev.text
+        if ev.start_s - prev[1] > gap_s:
+            return ev.text
+        return f"{prev[0]} {ev.text}"
 
     async def start_turn(self, question: str, *, speech_end_wall: float | None) -> None:
         if self.turn_active:
             await self.cancel_turn(reason="superseded")
+        self._last_turn_interrupted = False
         self._turn_id += 1
         self._cancel = threading.Event()
         o = self.options
@@ -245,6 +266,7 @@ class VoiceConversation:
         if not self._cancel.is_set():  # notify once, even if more partials arrive while winding down
             await self.sender.send({"type": "barge_in" if reason == "barge_in" else "turn_cancelled", "turn_id": self._turn_id})
             self._cancel.set()
+            self._last_turn_interrupted = reason == "barge_in"
         if wait:
             await self._task
 

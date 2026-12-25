@@ -181,3 +181,41 @@ def test_barge_in_does_not_block_asr(monkeypatch):
     assert second_partial_s < 0.5, f"ASR blocked for {second_partial_s:.2f}s behind the cancelled turn"
     assert sum(1 for m in msgs if m["type"] == "barge_in") == 1  # notified once
     assert [m for m in msgs if m["type"] == "done"][-1]["cancelled"] is True
+
+
+def _turn_questions(script, monkeypatch, frames, start=None):
+    client = make_client(FakeEngine(script), monkeypatch, pipeline=fake_pipeline)
+    with client.websocket_connect("/api/voice/ws") as ws:
+        ws.receive_text()
+        if start:
+            ws.send_text(json.dumps({"type": "start", "sample_rate": 16000, **start}))
+        ws.send_bytes(pcm())
+        recv_until(ws, "tts_chunk")  # turn 1 is answering
+        for _ in range(frames - 1):
+            ws.send_bytes(pcm())
+        ws.send_text(json.dumps({"type": "stop"}))
+        msgs = recv_until(ws, "turn_start")
+        msgs += recv_until(ws, "done")
+    return [m["question"] for m in msgs if m["type"] == "turn_start"]
+
+
+def test_voice_ws_pause_mid_question_continues_question(monkeypatch):
+    """A 0.6 s pause inside a question gives two finals; the second one must not be answered alone."""
+    script = {
+        1: [AsrEvent("final", "muốn nghỉ việc thì phải báo", 0, 0.0, 1.0, 5.0)],
+        2: [AsrEvent("partial", "trước bao nhiêu", 1, 1.6, 2.0, 5.0)],
+        3: [AsrEvent("final", "trước bao nhiêu ngày", 1, 1.6, 2.2, 5.0)],
+    }
+    assert _turn_questions(script, monkeypatch, 3) == ["muốn nghỉ việc thì phải báo trước bao nhiêu ngày"]
+
+
+def test_voice_ws_new_question_after_long_gap_is_not_merged(monkeypatch):
+    script = {
+        1: [AsrEvent("final", "kết hôn được nghỉ mấy ngày", 0, 0.0, 1.0, 5.0)],
+        2: [AsrEvent("partial", "tuổi nghỉ hưu", 1, 3.0, 3.5, 5.0)],
+        3: [AsrEvent("final", "tuổi nghỉ hưu là bao nhiêu", 1, 3.0, 4.0, 5.0)],
+    }
+    assert _turn_questions(script, monkeypatch, 3) == ["tuổi nghỉ hưu là bao nhiêu"]
+    # and the merge can be switched off
+    script[3] = [AsrEvent("final", "trước bao nhiêu ngày", 1, 1.3, 2.0, 5.0)]
+    assert _turn_questions(script, monkeypatch, 3, start={"continuation_gap_s": 0}) == ["trước bao nhiêu ngày"]

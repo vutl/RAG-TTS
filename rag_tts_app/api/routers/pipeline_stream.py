@@ -60,6 +60,8 @@ async def stt_rag_tts_stream(
         raise HTTPException(status_code=400, detail="Unsupported audio type")
 
     payload = await audio.read()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty audio file")
 
     try:
         asr_t0 = time.perf_counter()
@@ -95,6 +97,11 @@ async def stt_rag_tts_stream(
                 },
             },
         )
+        if not transcript.strip():
+            # Silence, noise or music: without this the empty question went to the LLM
+            # and the user heard "the documents have no information on this".
+            yield sse("error", {"stage": "asr", "message": "No speech recognized in the audio"})
+            return
         resolved_workspace_id = (workspace_id or settings.workspace_id).strip()
         resolved_system_prompt_id = (system_prompt_id or settings.system_prompt_id).strip()
         if not resolved_workspace_id:
