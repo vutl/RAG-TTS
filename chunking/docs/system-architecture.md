@@ -1,6 +1,6 @@
 # Chunking Backend Architecture
 
-Tài liệu này mô tả kiến trúc hiện tại của backend trong `/home/namdv/chunking`, tập trung vào các phần quan trọng nhất:
+Tài liệu này mô tả kiến trúc hiện tại của backend trong thư mục `chunking/`, tập trung vào các phần quan trọng nhất:
 
 - mô hình dữ liệu `workspace` / `document`
 - luồng ingest và xử lý document
@@ -12,6 +12,8 @@ Tài liệu này mô tả kiến trúc hiện tại của backend trong `/home/n
 - các API quan trọng để vận hành hệ thống
 
 Tài liệu bám theo code hiện tại, không mô tả kiến trúc tương lai chưa triển khai.
+
+Phần gốc do team RAG ở ATIN xây dựng. Những thay đổi thêm sau đó được tóm tắt ở [mục 20](#20-thay-đổi-sau-bản-atin); bảng đầy đủ kèm số đo nằm trong [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md#changes-to-the-bundled-rag-service-chunking) của repo.
 
 ## 1. Mục tiêu hệ thống
 
@@ -33,7 +35,7 @@ Các package quan trọng:
 - `app/core`
   - config, provider, app wiring
 - `app/services`
-  - orchestration và các service nghiệp vụ
+  - orchestration và các service nghiệp vụ, chia theo `document`, `ml`, `prompt`, `retrieval`, `vector`, `workspace`
 - `app/ingestion`
   - parser, document processor, PDF/DOCX/TXT pipeline
 - `app/bot`
@@ -64,9 +66,9 @@ Một workspace có:
 
 Code liên quan:
 
-- [/home/namdv/chunking/app/domain/types.py](/home/namdv/chunking/app/domain/types.py)
-- [/home/namdv/chunking/app/services/workspace_service.py](/home/namdv/chunking/app/services/workspace_service.py)
-- [/home/namdv/chunking/app/repositories/sqlite_metadata.py](/home/namdv/chunking/app/repositories/sqlite_metadata.py)
+- [app/domain/types.py](../app/domain/types.py)
+- [app/services/workspace/workspace_service.py](../app/services/workspace/workspace_service.py)
+- [app/repositories/sqlite_metadata.py](../app/repositories/sqlite_metadata.py)
 
 ### 3.2 Document
 
@@ -143,7 +145,7 @@ Không phụ thuộc vào Qdrant để biết document nào đang có.
 
 Code:
 
-- [/home/namdv/chunking/app/repositories/sqlite_metadata.py](/home/namdv/chunking/app/repositories/sqlite_metadata.py)
+- [app/repositories/sqlite_metadata.py](../app/repositories/sqlite_metadata.py)
 
 ### 4.2 Filesystem
 
@@ -152,15 +154,17 @@ Upload và artifact được lưu trên disk:
 - file source gốc sau upload
 - `parsed.json`
 - thư mục asset ảnh
+- system prompt (`system_prompts.json`)
 
-Vị trí gốc:
+Vị trí gốc (thư mục `data/` được tạo khi chạy, không có trong Git):
 
 - `data/uploads/...`
 - `data/processing/...`
+- `data/app_metadata.sqlite3`
 
 Config:
 
-- [/home/namdv/chunking/app/core/config.py](/home/namdv/chunking/app/core/config.py)
+- [app/core/config.py](../app/core/config.py)
 
 ### 4.3 Qdrant
 
@@ -185,7 +189,7 @@ Endpoint chính:
 
 Route:
 
-- [/home/namdv/chunking/app/api/routes/document.py](/home/namdv/chunking/app/api/routes/document.py)
+- [app/api/routes/document.py](../app/api/routes/document.py)
 
 Input:
 
@@ -229,7 +233,7 @@ mark document indexed
 
 Service trung tâm:
 
-- [/home/namdv/chunking/app/services/document_processing_service.py](/home/namdv/chunking/app/services/document_processing_service.py)
+- [app/services/document/document_processing_service.py](../app/services/document/document_processing_service.py)
 
 ## 6. DocumentProcessingService
 
@@ -289,7 +293,7 @@ Response upload hiện trả:
 
 `ensure_collection`
 
-- tạo collection Qdrant cho document nếu chưa có
+- tạo collection Qdrant của workspace nếu chưa có
 
 `index`
 
@@ -324,7 +328,7 @@ Ví dụ:
 
 Code:
 
-- [/home/namdv/chunking/app/ingestion/inspector.py](/home/namdv/chunking/app/ingestion/inspector.py)
+- [app/ingestion/inspector.py](../app/ingestion/inspector.py)
 
 ### 7.2 UnifiedDocumentProcessor
 
@@ -334,7 +338,7 @@ Nó không còn là orchestration nghiệp vụ chính; orchestration thật n�
 
 Code:
 
-- [/home/namdv/chunking/app/ingestion/document_processor.py](/home/namdv/chunking/app/ingestion/document_processor.py)
+- [app/ingestion/document_processor.py](../app/ingestion/document_processor.py)
 
 ### 7.3 Parser cụ thể
 
@@ -358,7 +362,9 @@ Flow cơ bản:
 - trích bảng
 - trích ảnh
 - trích text theo heading
-- merge/split thành chunk
+- merge/split thành chunk (tối đa 2200 ký tự, overlap 200)
+
+Trích bảng PDF cần `camelot-py`, hiện bị comment trong `requirements.txt`. Khi không có camelot, bước này được bỏ qua và chữ trong bảng vẫn nằm trong text.
 
 Điểm quan trọng:
 
@@ -381,7 +387,7 @@ Mục tiêu là không ép scanned PDF chạy chung đường với PDF text.
 
 Code:
 
-- [/home/namdv/chunking/app/services/chunk_dedup_service.py](/home/namdv/chunking/app/services/chunk_dedup_service.py)
+- [app/services/document/chunk_dedup_service.py](../app/services/document/chunk_dedup_service.py)
 
 Các loại bị loại:
 
@@ -444,7 +450,7 @@ Mỗi image asset có thể gồm:
 
 Code:
 
-- [/home/namdv/chunking/app/services/asset_service.py](/home/namdv/chunking/app/services/asset_service.py)
+- [app/services/document/asset_service.py](../app/services/document/asset_service.py)
 
 ### 10.4 Kết quả của Phase 8
 
@@ -518,11 +524,13 @@ Nó làm:
 - nếu request có `workspace_id` hoặc `document_ids`, nó map sang document đã `indexed`
 - resolve `workspace.collection_name`
 - build danh sách workspace collection để query
-- gọi LangGraph
+- gọi LangGraph (`POST /chat`), hoặc stream token (`POST /chat?stream=true`)
+
+Nếu `system_prompt_id` không tồn tại, API trả lỗi. Khi khởi động lần đầu, hệ thống chỉ tạo sẵn hai prompt: `rag_answer` và `general`.
 
 Code:
 
-- [/home/namdv/chunking/app/services/chat_service.py](/home/namdv/chunking/app/services/chat_service.py)
+- [app/services/retrieval/chat_service.py](../app/services/retrieval/chat_service.py)
 
 ### 12.3 LangGraph
 
@@ -540,20 +548,26 @@ Vai trò:
 - retrieval lấy context
 - generation tạo câu trả lời
 
+Router có hai chế độ (`ROUTER_MODE`): `llm` (mặc định, gọi LLM để phân loại) và `rules` (chỉ câu chào hỏi vào `general`, câu hỏi về ảnh vào `rag_with_images`, còn lại vào `rag`; không gọi LLM).
+
+Khi `stream=true`, [app/bot/streaming.py](../app/bot/streaming.py) chạy cùng các node theo cùng thứ tự router → retrieve, rồi stream trực tiếp từng token của LLM. Đường này không đi qua graph đã compile, nên nếu sửa thứ tự trong `graph.py` thì phải sửa cả `streaming.py`.
+
 ### 12.4 Retrieval text
 
 Flow:
 
+- viết lại câu hỏi dài thành câu ngắn, nếu bật `QUERY_REWRITE_MIN_WORDS`
 - embedding câu hỏi
-- query `VectorService`
-- rerank nếu có
-- fallback raw vector ranking nếu reranker lỗi
-- format thành context string
+- query `VectorService`, lấy 15 chunk gần nhất
+- nếu `RETRIEVAL_MODE=hybrid`: tìm thêm 15 chunk bằng BM25 ([lexical_index.py](../app/services/retrieval/lexical_index.py)) rồi gộp hai danh sách bằng RRF (k = 60)
+- rerank theo `RERANKER_MODE`
+- fallback về thứ tự trước rerank nếu reranker lỗi
+- lấy `TEXT_TOP_K` chunk đầu (mặc định 5), format thành context string
 
 Lưu ý kiến trúc:
 
 - retrieval runtime không gọi `QdrantClient` trực tiếp
-- `app/services/vector_service.py` là nơi duy nhất bọc API Qdrant trong runtime chính
+- `app/services/vector/qdrant_vector_service.py` là nơi duy nhất bọc API Qdrant trong runtime chính
 
 ### 12.5 Retrieval image
 
@@ -575,8 +589,10 @@ Reranker không còn dùng global model trực tiếp trong retrieval như trư�
 
 Hiện tại:
 
-- retrieval ưu tiên rerank
-- nếu reranker lỗi hoặc thiếu model path, hệ thống fallback về ranking gốc từ Qdrant
+- `RERANKER_MODE=bi_encoder` (mặc định, hành vi gốc): encode câu hỏi và chunk riêng rồi so cosine. Checkpoint `Vietnamese_Reranker` là cross-encoder, nên chế độ này bỏ mất phần chấm điểm và cho kết quả kém
+- `RERANKER_MODE=cross_encoder`: dùng checkpoint đúng cách
+- `RERANKER_MODE=none`: giữ nguyên thứ tự trước rerank (demo giọng nói dùng chế độ này)
+- nếu reranker lỗi hoặc thiếu model path, hệ thống fallback về thứ tự trước rerank
 
 Điều này giúp:
 
@@ -592,11 +608,11 @@ Embedding dùng `SentenceTransformer` local.
 Hiện tại có 2 cơ chế tránh giữ memory quá lâu:
 
 - cleanup chủ động sau khi xử lý xong một document trong `DocumentProcessingService`
-- idle unload sau 10 phút không dùng
+- idle unload sau 10 phút không dùng (`EMBEDDING_IDLE_TIMEOUT_SECONDS`)
 
 ### 14.2 Reranker model
 
-Reranker có service riêng và cũng unload sau 10 phút idle.
+Reranker có service riêng và cũng unload sau 10 phút idle (`RERANKER_IDLE_TIMEOUT_SECONDS`).
 
 ### 14.3 Tại sao cần cơ chế này
 
@@ -630,6 +646,7 @@ Thiết kế hiện tại cân bằng giữa:
 ### 15.3 Chat
 
 - `POST /chat`
+- `POST /chat?stream=true` (server-sent events, từng token)
 
 ### 15.4 System prompt
 
@@ -673,7 +690,9 @@ Chỉ nên dùng khi:
 
 Các điểm cần biết của kiến trúc hiện tại:
 
-- chat nội bộ vẫn đang đi qua LangGraph rồi mới build answer
+- có hai đường chat (LangGraph và streaming) phải giữ đồng bộ bằng tay
+- các route `/chat`, `/documents`, `/workspaces` chưa yêu cầu đăng nhập; phần JWT mới là ví dụ với danh sách user trong RAM
+- index BM25 nằm trong RAM và chỉ dựng lại khi số chunk trong collection thay đổi
 - PDF parse còn khá nặng, đặc biệt nếu nhiều bảng/ảnh
 - DOCX image summary cũng có thể làm `parse` chậm nếu tài liệu có nhiều ảnh
 - image summary có thể là bottleneck lớn trong `parse`
@@ -693,19 +712,33 @@ Nhìn theo plan:
 - Phase 11: workspace-based Qdrant layout đã là storage model chính
 - Phase 12: vector store abstraction đã là codepath chính
 
-Một số utility/evaluation path có thể vẫn cần rà thêm khi mở rộng hybrid retrieval, nhưng runtime chính đã đi theo Phase 11/12.
+`app/utils/RRF_retrieval.py` và `app/utils/hybrid_retrieval.py` chỉ còn được script đánh giá dùng. Runtime dùng `retriever_service.py` và `lexical_index.py`.
 
 ## 19. File tham chiếu quan trọng nhất
 
 Nếu cần đọc code nhanh, nên bắt đầu từ:
 
-- [/home/namdv/chunking/app/api/main.py](/home/namdv/chunking/app/api/main.py)
-- [/home/namdv/chunking/app/api/routes/document.py](/home/namdv/chunking/app/api/routes/document.py)
-- [/home/namdv/chunking/app/api/routes/chat.py](/home/namdv/chunking/app/api/routes/chat.py)
-- [/home/namdv/chunking/app/api/routes/workspace.py](/home/namdv/chunking/app/api/routes/workspace.py)
-- [/home/namdv/chunking/app/services/document_processing_service.py](/home/namdv/chunking/app/services/document_processing_service.py)
-- [/home/namdv/chunking/app/services/chat_service.py](/home/namdv/chunking/app/services/chat_service.py)
-- [/home/namdv/chunking/app/services/asset_service.py](/home/namdv/chunking/app/services/asset_service.py)
-- [/home/namdv/chunking/app/services/chunk_dedup_service.py](/home/namdv/chunking/app/services/chunk_dedup_service.py)
-- [/home/namdv/chunking/app/ingestion/document_processor.py](/home/namdv/chunking/app/ingestion/document_processor.py)
-- [/home/namdv/chunking/app/domain/types.py](/home/namdv/chunking/app/domain/types.py)
+- [app/api/main.py](../app/api/main.py)
+- [app/api/routes/document.py](../app/api/routes/document.py)
+- [app/api/routes/chat.py](../app/api/routes/chat.py)
+- [app/api/routes/workspace.py](../app/api/routes/workspace.py)
+- [app/services/document/document_processing_service.py](../app/services/document/document_processing_service.py)
+- [app/services/retrieval/chat_service.py](../app/services/retrieval/chat_service.py)
+- [app/services/document/asset_service.py](../app/services/document/asset_service.py)
+- [app/services/document/chunk_dedup_service.py](../app/services/document/chunk_dedup_service.py)
+- [app/ingestion/document_processor.py](../app/ingestion/document_processor.py)
+- [app/domain/types.py](../app/domain/types.py)
+
+## 20. Thay đổi sau bản ATIN
+
+Mỗi thay đổi có biến cấu hình, và giá trị mặc định giữ hành vi gốc, trừ các lỗi rõ ràng.
+
+| Thay đổi | Vì sao | Biến / file |
+|---|---|---|
+| Stream token thật | Bản cũ chờ có đủ câu trả lời rồi mới cắt thành từng chữ | `app/bot/streaming.py` |
+| Hybrid retrieval | Dense search hay trượt tên riêng, mã, từ viết tắt | `RETRIEVAL_MODE` |
+| Ba chế độ reranker | Cross-encoder từng bị load như bi-encoder | `RERANKER_MODE`, `RERANKER_MAX_SEQ_LENGTH` |
+| Router theo luật | Router LLM đẩy nhầm câu trong tài liệu sang nhánh không retrieval | `ROUTER_MODE` |
+| Số chunk trong prompt | Prompt ngắn hơn thì token đầu tiên ra sớm hơn | `TEXT_TOP_K` |
+| Viết lại câu hỏi dài | Model 7B từ chối khi câu hỏi nằm trong một câu chuyện dài | `QUERY_REWRITE_MIN_WORDS`, `QUERY_REWRITE_KEEP_ORIGINAL` |
+| Parse PDF văn bản luật | Heading "Chương", "Điều" không được nhận ra; một bộ luật chỉ ra 2 chunk | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |

@@ -110,7 +110,7 @@ class Settings(BaseSettings):
     # least this many words are rewritten; 0 disables it (original behaviour). One extra LLM call.
     QUERY_REWRITE_MIN_WORDS: int = 0
     # Also show the original words in the answer prompt, under the rewritten question. Off: on real
-    # callers' questions the story pulled the 7B model back to refusing (WORKLOG 10.26).
+    # callers' questions the story pulled the 7B model back to refusing (docs/ARCHITECTURE.md in the repository root).
     QUERY_REWRITE_KEEP_ORIGINAL: bool = False
     OCR_PAGE_CONCURRENCY: int = 2
     OCR_MAX_OUTPUT_TOKENS: int = 2048

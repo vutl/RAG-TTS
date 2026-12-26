@@ -1,8 +1,8 @@
 # RAG-TTS — Architecture
 
-A Vietnamese voice assistant: the user speaks, the system answers from internal documents, and speaks the answer back. The answer starts playing while the LLM is still generating.
+A Vietnamese voice assistant: the user speaks, the system answers from a set of documents, and speaks the answer back. The answer starts playing while the LLM is still generating.
 
-This repository is the **voice layer**. The document RAG service (ingestion, hybrid retrieval, LangGraph agent, LLM serving) is a separate service it talks to over HTTP/SSE.
+`rag_tts_app/` is the **voice layer**. The document RAG service (ingestion, retrieval, LangGraph workflow, LLM calls) runs as a separate process it talks to over HTTP/SSE. Its code was built by the team at ATIN and is bundled in `chunking/`, with the changes listed [at the end](#changes-to-the-bundled-rag-service-chunking).
 
 > Origin: I built the first version of this pipeline at ATIN. This repository is my independent continuation of it: refactored, tested, instrumented, with the latency fixes listed in [Changes since the ATIN version](#changes-since-the-atin-version).
 
@@ -26,8 +26,8 @@ flowchart LR
         SSE["SSE emitter"]
     end
 
-    subgraph RAG["RAG service (separate, team-built)"]
-        RET["hybrid retrieval<br/>BM25 + dense, RRF, reranker"]
+    subgraph RAG["RAG service (separate process, team-built, chunking/)"]
+        RET["retrieval<br/>BM25 + dense, RRF<br/>(reranker optional, off in the demo)"]
         LLM["LLM (vLLM or Ollama)<br/>streams tokens"]
     end
 
@@ -39,7 +39,7 @@ flowchart LR
 | Component | Model / tech | Where it runs | Why this choice |
 |---|---|---|---|
 | ASR | `hynt/Zipformer-30M-RNNT-6000h`: Zipformer encoder + pruned RNN-Transducer, ~30M params, trained on ~6,000 h of Vietnamese; int8 ONNX through `sherpa-onnx` `OfflineRecognizer` | **CPU**, 1 thread | Small enough to run on CPU (RTF is reported per request in `asr_done`), which keeps the GPU free for the LLM. One thread, not four: after each decode ONNX Runtime's worker threads spin-wait for about a second, which slowed the RAG service's CPU embedder 6x (§8). A transducer has an internal label-dependent predictor, so it does not need an external LM the way CTC does. |
-| RAG | separate service: `/chat?stream=true` (bundled in `chunking/`) | LLM on GPU (vLLM at ATIN, Ollama in the local demo); embedder on CPU | Owned by the RAG team; this repo is a client. |
+| RAG | separate service: `/chat?stream=true` (bundled in `chunking/`) | LLM on GPU (vLLM at ATIN, Ollama in the local demo); embedder on CPU | Built by the RAG team; the voice layer is only a client of its HTTP API. |
 | Segmenter | `StreamingTextAggregator` | CPU | TTS needs whole phrases: too short sounds choppy, too long delays the first audio. |
 | TTS | VieNeu-TTS. Default `RAG_TTS_MODE=auto` = **v3turbo** (PyTorch on GPU, ONNX on CPU; 48 kHz; `infer_stream()` yields ~0.3 s pieces). `RAG_TTS_MODE=fast` = the ATIN engine: LM backbone (`pnnbao-ump/VieNeu-TTS`) on LMDeploy generates neural-codec tokens, `neuphonic/distill-neucodec` decodes them. Preset voices are cached. | v3turbo on **CPU** in the 8 GB demo (RTF ≈ 0.3; the GPU is left to the 7B LLM). GPU when there is room. | Natural Vietnamese prosody, but autoregressive, so it is slow per character. That is the bottleneck this design works around. |
 | Transport | Server-Sent Events | — | One-way server → browser stream, works over plain HTTP, easy to debug. (Trade-off: see §6. The real-time mode in §4 uses a WebSocket instead.) |
@@ -173,27 +173,45 @@ sequenceDiagram
 
 | `RAG_TTS_STREAMING_ASR_BACKEND` | How it works | Cost | When to use |
 |---|---|---|---|
-| **`vad_offline`** (default) | Silero VAD (`sherpa-onnx`) segments the audio. Each closed segment goes to the same offline Zipformer as upload mode, so the **final transcript is identical to offline decoding**. Partials re-decode the open segment every 0.6 s of audio (on the audio clock, so results do not depend on network jitter). | Each partial re-decodes the whole open segment, so partial cost grows with utterance length (quadratic overall); `RAG_TTS_STREAMING_PARTIAL_MAX_WINDOW_S` (10 s) caps it. End-of-utterance latency = VAD silence hangover + one decode. | The Vietnamese Zipformer checkpoints I could find (`hynt/Zipformer-30M-RNNT-6000h`, sherpa `zipformer-vi-2025-04-20`) are **offline** (full-context) models, so this is the backend that works today. |
+| **`vad_offline`** (default) | Silero VAD (`sherpa-onnx`) segments the audio. Each closed segment goes to the same offline Zipformer as upload mode, with 0.3 s of audio added before it. This is **pseudo-streaming**: the model itself is not a streaming model. Partials re-decode the open segment every 0.6 s of audio (on the audio clock, so results do not depend on network jitter). | Each partial re-decodes the whole open segment, so partial cost grows with utterance length (quadratic overall); `RAG_TTS_PARTIAL_MAX_WINDOW_S` (10 s) caps it. End-of-utterance latency = VAD silence hangover + one decode. | The Vietnamese Zipformer checkpoints I could find (`hynt/Zipformer-30M-RNNT-6000h`, sherpa `zipformer-vi-2025-04-20`) are **offline** (full-context) models, so this is the backend that works today. |
 | **`online`** | `sherpa_onnx.OnlineRecognizer.from_transducer` with a *streaming* (chunked, causal-attention) Zipformer. Decodes incrementally with constant work per chunk; end of utterance comes from the transducer's own endpoint rules (`rule1` 2.4 s silence with nothing decoded, `rule2` 0.8 s trailing silence after text, `rule3` 20 s max). | Limited right context usually costs some WER compared with a full-context model of the same size. | Needs a streaming checkpoint in `RAG_TTS_ONLINE_ASR_DIR`. Training or fine-tuning a Vietnamese streaming Zipformer is on the roadmap. |
 
 Both backends implement the same session interface (`accept(samples) → events`, `finish() → events`), so the WebSocket layer, the tests and the client do not depend on which one is used.
 
 ### Latency, measured
 
-`scripts/stream_asr_client.py` streams wav files at real-time speed (paced by the audio clock), then reports how long the server took to send the transcript after the speech ended. Setup: Apple M1 CPU, `vad_offline` backend, Zipformer-30M int8 with 4 threads, Silero VAD. Inputs: 2 Vietnamese questions (2.6 s and 4.8 s of speech).
+Setup: Windows 11, i7-12700K, `vad_offline` backend, Zipformer-30M int8 with 1 thread per decode, Silero VAD with 0.5 s of silence. VIVOS test utterances (read speech, human voices) followed by silence, sent to `/api/asr/stream` in 100 ms frames at real-time speed by several simultaneous clients. ASR only: no RAG, LLM or TTS running.
 
-| VAD min silence | end of speech → final transcript (p50, server `lag_ms`) | same, measured by the client | decode time of the final |
+| simultaneous speakers | decode of the final p50 / p95 | end of speech → final transcript p50 / p95 / p99 | server CPU cores |
 |---|---|---|---|
-| 0.3 s | 375 ms | 379 ms | 55–69 ms |
-| **0.5 s** (default) | **562 ms** | **565 ms** | 47–52 ms |
-| 0.8 s | 867 ms | 870 ms | 39–67 ms |
+| 8 | 42 / 62 ms | 575 / 734 / 772 ms | 0.4 |
+| 64 | 45 / 69 ms | 586 / 738 / 791 ms | 2.6 |
+| 96 | 49 / 76 ms | 596 / 743 / 789 ms | 4.1 |
+| 128 | 52 / 76 ms | 671 / 1033 / 1189 ms | 5.4 |
 
-- End-of-turn latency is roughly *VAD silence + 60 ms*. The silence threshold is the main control, and ASR decode is a small part of it.
-- In upload mode the clock only starts once the file has been uploaded and decoded in full. Here the transcript is ready about 0.56 s after the user stops talking. The RAG → TTS stage then starts with `request_t0` set to the moment the last speech audio arrived, so `e2e_first_audio_ms` covers the whole wait the user experiences.
-- In all three runs the final transcripts matched offline decoding word for word. The first partial arrived after about 0.85–0.95 s: the VAD needs about 0.25 s of speech, then partials are produced every 0.6 s.
-- **Limits of this measurement.** The audio is clean synthetic speech (macOS `say`) with no pauses inside the sentence. So it measures the mechanics, not accuracy. It also cannot measure the cost of a short silence threshold: in real speech, 0.3 s will split a user who pauses to think. Picking the threshold properly needs real conversational audio, scored on both latency and false endpoints. That evaluation is not done yet.
+"End of speech" is the last 20 ms frame within 35 dB of the loudest one. With a stricter 25 dB reference the same runs give 678 / 770 ms at 8 speakers, so quote **p50 0.6-0.7 s and p95 about 0.75 s**.
 
-`lag_ms` = time the event was sent − time the audio at the event's `end_s` reached the server (`ArrivalClock`). It leaves out network delay and the browser's capture buffer.
+- **About 90% of that wait is endpointing** (0.5 s of silence plus framing), not decoding. A model twice as fast would save about 20 ms.
+- The first partial arrives about 0.9 s after speech starts (p95 1.5 s): the VAD needs about 0.25 s of speech, and the first partial needs 0.6 s of audio. Partials then refresh every ~0.6 s.
+- Offline decoding of the same 760 files: RTF 0.014 with 1 thread, 0.009 with 4.
+- At 128 speakers decode time does not grow but the tail does, so requests are queueing. The machine is at 33% CPU; the cause has not been profiled.
+
+**Choosing the silence length.** Share of utterances cut into two or more pieces:
+
+| silence | read sentences (VIVOS, 760) | spontaneous speech (500 clips) |
+|---|---|---|
+| 0.2 s | 12.0% | 57.0% |
+| 0.3 s | 6.7% | 39.6% |
+| **0.5 s** (default) | 1.7% | 16.6% |
+| 0.8 s | 0.5% | 5.0% |
+
+WER barely changes between these settings, because the pieces are joined again when scoring. The damage is an incomplete question sent to the LLM. To limit it, speech that resumes within 1.5 s (`continuation_gap_s`) while the previous turn is still running, or after it was interrupted, is joined to the previous question.
+
+**The final is not always identical to offline decoding.** The model is the same, but the VAD cuts the audio first and can drop a soft first word. WER without and with the VAD: VIVOS 4.67% → 4.90%; FLEURS 6.6% → 9.6%, reduced to 8.6% by adding 0.3 s of audio before each segment (pre-roll). Quiet and telephone audio lose more (§9).
+
+**Limits of this measurement.** Clean read speech, digital silence after the sentence, localhost, one machine. In babble noise the VAD kept the utterance open about 3.7 s longer.
+
+`scripts/stream_asr_client.py` runs the single-client version of this test. `lag_ms` = time the event was sent − time the audio at the event's `end_s` reached the server (`ArrivalClock`). It leaves out network delay and the browser's capture buffer.
 
 ### Barge-in and its failure modes
 
@@ -240,11 +258,13 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 | Decision | Alternative | Why | Cost |
 |---|---|---|---|
 | Upload mode: offline ASR on the finished utterance | Streaming ASR | Simple and accurate; utterances are short questions | Adds upload + ASR time after the user stops; no barge-in (real-time mode in §4 removes both) |
-| Real-time default: VAD + offline model (pseudo-streaming) | True streaming transducer | Only offline Vietnamese Zipformer checkpoints are available; finals are exactly the offline transcript | Partial cost grows with utterance length; endpoint latency ≈ VAD silence + decode |
+| Real-time default: VAD + offline model (pseudo-streaming) | True streaming transducer | I found only offline Vietnamese Zipformer checkpoints; same model and full context as upload mode | Partial cost grows with utterance length; latency ≈ VAD silence + decode; the VAD can cut soft speech (§4) |
 | WebSocket + binary PCM16 for real-time mode | SSE upload / Opus frames | Needs a client → server audio channel; PCM keeps the server free of codec work | ~256 kbit/s upstream (Opus would be ~10× smaller) |
-| ASR on CPU (int8) | GPU ASR | GPU is the scarce resource (LLM + TTS) | CPU-bound; must not run on the event loop |
-| Segment-level TTS | Whole-answer TTS / token-level | Whole answer = seconds of silence; per-token = choppy prosody | First audio waits for the whole first segment |
-| Short first segment (comma allowed, 12–80 chars) | Same rules for all segments | Time-to-first-audio is dominated by the first segment's synthesis | First phrase can be a little shorter than natural |
+| ASR on CPU (int8) | GPU ASR | GPU is the scarce resource (the LLM) | CPU-bound; must not run on the event loop |
+| TTS on CPU in the 8 GB demo | TTS on the GPU | Qwen2.5-7B Q4 and TTS together overflowed 8 GB: first audio 31-60 s, against 4-6 s with TTS on CPU | RTF ≈ 0.3 instead of ≈ 0.13 |
+| No reranker in the demo | Cross-encoder reranker | On a 158-question test set hybrid retrieval already had the right chunk in the top 5 every time; the reranker did not improve it and cost ~3.7 s on CPU | Questions that share few words with the documents may need one |
+| Segment-level TTS, streamed in ~0.3 s pieces | Whole-answer TTS / token-level | Whole answer = seconds of silence; per-token = choppy prosody | The LLM still has to finish the first segment's text |
+| Short first segment (comma allowed, 12–80 chars) | Same rules for all segments | The first sound waits until the LLM has written the first segment | First phrase can be a little shorter than natural |
 | Punctuation only counts when followed by whitespace | Cut at any `.` | Vietnamese writes `1.000.000`; a token boundary after `1.` must not split the number | Waits for one more token at sentence ends |
 | Bounded segment queue (16) | Unbounded | Back-pressure: a fast LLM cannot build up unbounded pending TTS work | RAG thread can block (polls `stop_flag`) |
 | SSE + base64 WAV (upload mode) | WebSocket + binary PCM/Opus | Simple, debuggable, HTTP-friendly | ~33% base64 overhead; no client → server audio channel |
@@ -255,11 +275,12 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 ## 7. Known limitations and roadmap
 
 1. **A real streaming Vietnamese Zipformer.** Fine-tune a chunked (causal) Zipformer so the `online` backend has a checkpoint; compare WER and end-of-turn latency with `vad_offline` on the same audio.
-2. **Echo-robust barge-in and a tuned endpointer.** Evaluate false barge-ins and false endpoints on real conversational audio; add a speech-duration gate, then AEC or a TTS-voice rejection gate (§4).
+2. **Echo-robust barge-in and a noise-robust endpointer.** The silence setting was compared on real audio (§4), but endpointing in babble noise is slow and false barge-ins have not been measured. Level normalization before the VAD would help quiet and telephone audio. Add a speech-duration gate, then AEC or a TTS-voice rejection gate (§4).
 3. **More hardware for the remaining ~1-2 s.** The LLM's prefill and first token (0.5-1.5 s for a ~1.5k-token prompt on an RTX 2070) and the CPU embedder are what is left (§8). A larger GPU would let the embedder and TTS move to the GPU and shorten prefill.
 4. **Batched TTS server.** One process that batches segments from all requests, instead of N threads per request sharing one model.
 5. **ASR text for RAG.** Transcripts are lower-case with no punctuation. Add punctuation restoration and inverse text normalization (numbers, dates, English terms) before retrieval.
-6. **Evaluation.** In-domain WER/CER for ASR, and end-to-end task success (was the spoken answer correct?), not only latency.
+6. **Answer quality.** The 7B LLM is the weakest stage (§9): wrong refusals, and misheard words repeated in the answer. A separate "can this be answered?" check and a larger model are the next things to try.
+7. **Model license.** The Zipformer checkpoint is CC-BY-NC-ND: research and demo use only.
 
 ---
 
@@ -276,7 +297,43 @@ Local demo: RTX 2070 8 GB, i7-12700K, Qwen2.5-7B Q4 on Ollama, bge-m3 embedder o
 
 How the last one was found: the RAG log showed 0.7-0.9 s for the retrieval step inside voice requests, but 0.12-0.36 s for the same questions sent straight to the RAG API. A sampling profiler (py-spy) put the time inside the embedder's forward pass, so the model itself was slow, not waiting. Per-process CPU sampling showed this server at ~400% CPU for ~0.9 s right after a 37 ms ASR decode, while all its Python threads were idle: native threads. A standalone test confirmed it: after one 41 ms decode with 4 threads, the process burns 2.5 cores for the next second (ONNX Runtime worker threads spin-wait for new work); with 1 thread the decode takes 62 ms and nothing spins. The spin overlapped exactly with the embedding of the question in the other process.
 
+A later, larger test gave a median of **1.27 s** and a p90 of 1.70 s for short questions that had not been asked before (n = 46). Repeated questions are faster (median 0.83 s, n = 627) because Ollama reuses the cached prompt, so they should not be quoted as the first-audio latency.
+
 Where the remaining time goes: retrieval 0.05-0.4 s, LLM prefill + first token 0.5-1.5 s, first segment text 0.2-0.5 s, first TTS piece ~0.15 s.
+
+**Windows efficiency mode (EcoQoS).** Windows 11 sometimes throttles background processes. Forcing that mode on both servers raised first audio from 0.87 s to 1.67 s (median of 6 repeated questions) and made 4 ASR threads slower than 1. When running the servers in the background on Windows, turn it off for them with `SetProcessInformation(ProcessPowerThrottling)`.
+
+---
+
+## 9. Accuracy and robustness (measured)
+
+Same machine as §8. Normalized WER, numbers read out as words on both sides.
+
+**ASR (Zipformer-30M, greedy, whole file)**
+
+| Data | utterances | WER |
+|---|---|---|
+| VIVOS, clean read speech | 760 | 4.7% |
+| Common Voice, crowd-sourced microphones | 1,274 | 4.3% |
+| FLEURS, read sentences | 857 | 6.6% |
+| ViMD, TV from 63 provinces | 2,026 | 7.4% (North 6.4, South 7.0, Central 8.9) |
+| VietMed, spontaneous medical speech, 8 kHz | 3,437 | 13.0% |
+
+- The model card lists FLEURS and VietMed among the training sources, so those two may be optimistic.
+- On FLEURS, ordinary Vietnamese words have a 2.3% error rate; foreign words and loanwords about 70%. Hotwords fix known terms only.
+- Stationary noise (office, bus, kitchen) is almost harmless even at 0 dB SNR. Babble (15-17%) and a distant microphone (16%) are not. These conditions were simulated.
+- Through the live VAD, simulated telephone audio goes from 7.1% to 29.9% (25.9% with pre-roll): many quiet or narrow-band utterances never open a segment.
+
+**Whole pipeline (public Labour Code document, spoken questions)**
+
+| Test | Result |
+|---|---|
+| 12 questions × 25 synthetic voices | 297 of 300 answered correctly |
+| 24 runs in each of 14 conditions (clean + 13 simulated noise/codec) | 22-23 of 24 correct in every condition |
+| Right article in the top 3 | 583 of 583, including 23 misheard transcripts |
+| Long real questions from the web (sent as text) | 57% of answerable runs correct → 71% after adding the question rewrite; out-of-scope questions always refused |
+
+**Where it breaks.** Not retrieval but the LLM: one wrong tone mark in the transcript can make it refuse an answerable question, and in 14 of 49 runs with an ASR error it repeated the misheard word aloud.
 
 ---
 
@@ -302,11 +359,15 @@ Where the remaining time goes: retrieval 0.05-0.4 s, LLM prefill + first token 0
 | ASR on 1 thread | ONNX Runtime spin after each decode slowed the RAG embedder 6x (§8) | `core/settings.py` |
 | ASR hotwords: beam search + sherpa-onnx contextual biasing + canonical spelling | Product names in English were heard as Vietnamese syllables | `services/asr_hotwords.py`, `services/asr_zipformer_service.py` |
 | Markdown and image tags stripped before TTS; pronunciation lexicon | TTS read `**`, bullets, table pipes and image ids aloud; unknown all-caps names were spelled letter by letter | `services/speech_text.py` |
+| Audio longer than 30 s decoded in pieces, cut at the quietest point | Decoding needed ~50 MB of RAM per second of audio; a few files of 4-6 minutes in parallel exhausted 32 GB | `services/asr_zipformer_service.py` |
+| 0.3 s pre-roll before each VAD segment | Silero starts late on soft speech and dropped first words: FLEURS through the VAD 9.6% → 8.6% WER | `services/streaming_asr/vad.py` |
+| Silence, noise and empty uploads end with a clear error | Silence was transcribed as "<" and the LLM answered it aloud | `api/routers/pipeline_stream.py`, `services/asr_zipformer_service.py` |
+| A question resumed within 1.5 s is joined to its first half | A 0.6-0.8 s pause split one question into two turns | `api/routers/realtime.py` |
 | Voice list API and dropdown | Voice ids had to be typed; a wrong id silently fell back to another voice | `api/routers/tts.py`, `web/static/voices.js` |
 
 ## Changes to the bundled RAG service (`chunking/`)
 
-The RAG service is the team's code. These are the changes made while running it locally; each one is behind a setting whose code default keeps the original behaviour, unless it was a plain bug.
+The RAG service is the team's code. These are the changes made while running it locally; each one is behind a setting whose code default keeps the original behaviour, unless it was a plain bug. The numbers in §8 and §9 were measured with `RETRIEVAL_MODE=hybrid`, `RERANKER_MODE=none`, `ROUTER_MODE=rules`, `TEXT_TOP_K=3`, `QUERY_REWRITE_MIN_WORDS=25`, not with the code defaults.
 
 | Change | Problem it fixes | Setting / where |
 |---|---|---|

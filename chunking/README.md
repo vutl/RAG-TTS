@@ -5,24 +5,26 @@
 [![LangGraph](https://img.shields.io/badge/LangGraph-Agentic_Workflow-red.svg)](https://github.com/langchain-ai/langgraph)
 [![Qdrant](https://img.shields.io/badge/Vector_DB-Qdrant-critical.svg)](https://qdrant.tech/)
 
-A production-ready RAG (Retrieval-Augmented Generation) pipeline specifically optimized for Vietnamese documents. It features a multi-stage ingestion process that extracts text, tables, and images, creating high-quality semantic chunks for complex retrieval tasks.
+> This service was built by the RAG team at ATIN and is bundled here so the voice app can run against a real backend. The changes made since then are listed in [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#changes-to-the-bundled-rag-service-chunking). No documents are included.
+
+A RAG (Retrieval-Augmented Generation) pipeline for Vietnamese documents. It features a multi-stage ingestion process that extracts text, tables, and images, creating high-quality semantic chunks for complex retrieval tasks.
 
 Detailed architecture and flow documentation:
-- [System Architecture](docs/system-architecture.md)
+- [System Architecture](docs/system-architecture.md) (Vietnamese)
 
 ## 🚀 Key Features
 
-*   **Advanced Vietnamese Processing:** Optimized for the Vietnamese language using PhoBERT-based embeddings and specialized tokenizers.
+*   **Vietnamese Processing:** a local `sentence-transformers` embedding model (the demo uses a Vietnamese fine-tune of bge-m3) and `pyvi` word segmentation for keyword search.
 *   **Multi-Modal Ingestion:** 
     *   **PDF/DOCX Extraction:** Sophisticated parsing that respects document hierarchy (headings, sections).
-    *   **Table Extraction:** Automatically identifies tables and converts them to Markdown format for better LLM reasoning.
+    *   **Table Extraction:** Converts tables to Markdown. For PDFs this needs `camelot-py`, which is commented out in `requirements.txt`; without it PDF tables stay in the text.
     *   **Image Understanding:** Extracts images from PDF and DOCX, then generates semantic descriptions with vLLM vision to enable visual RAG.
-*   **Hybrid Retrieval System:** Combines BM25 (keyword) and Dense (semantic) search using Reciprocal Rank Fusion (RRF) and Cross-Encoder reranking for maximum precision.
-*   **Agentic Reasoning (LangGraph):** A robust state-machine workflow that routes queries between:
+*   **Retrieval:** dense (semantic) search by default; `RETRIEVAL_MODE=hybrid` adds BM25 keyword search and merges both lists with Reciprocal Rank Fusion (RRF). An optional reranker has three modes (see [Configuration](#2-configuration)).
+*   **Routing (LangGraph):** A state-machine workflow that routes queries between:
     *   **Text RAG:** For standard document-based questions.
     *   **Image RAG:** For questions requiring visual context (graphs, charts, photos).
     *   **General Knowledge:** For off-topic or general queries.
-*   **Production-Ready Backend:** Built with FastAPI, featuring JWT authentication, Pydantic validation, and scalable vector search.
+*   **Backend:** FastAPI with Pydantic validation, real token streaming (`/chat?stream=true`), SQLite metadata and Qdrant vectors. The JWT login routes are only an example with an in-memory user list: `/chat`, `/documents` and `/workspaces` are **not** protected.
 
 ---
 
@@ -31,13 +33,19 @@ Detailed architecture and flow documentation:
 ```text
 ├── app/                       # Main application package
 │   ├── api/                   # FastAPI endpoints (Routes, Schemas, Auth)
-│   ├── bot/                   # RAG reasoning logic (LangGraph workflow)
-│   ├── ingestion/             # Document processing pipelines (PDF, DOCX)
-│   ├── core/                  # Configuration, LLM setup, Security
-│   └── utils/                 # Hybrid retrieval (BM25, RRF), Text processing
-├── scripts/                   # Evaluation, Reranking, and Embedding scripts
-├── data/                      # Sample documents and test files
-├── models/                    # Local model weights (Embeddings, Reranker)
+│   ├── bot/                   # LangGraph workflow, prompts, token streaming
+│   ├── core/                  # Configuration, LLM client, providers, security
+│   ├── domain/                # Internal types
+│   ├── ingestion/             # Document parsers (PDF, scanned PDF, DOCX, TXT)
+│   ├── repositories/          # SQLite metadata (workspaces, documents)
+│   ├── retrieval/             # Builds the context text for the prompt
+│   ├── services/              # document/, ml/, prompt/, retrieval/, vector/, workspace/
+│   └── utils/                 # Text processing; older retrievers used by the eval scripts
+├── scripts/                   # Ingestion and evaluation scripts
+├── tests/                     # pytest
+├── docs/system-architecture.md
+├── data/                      # Created at runtime: uploads, SQLite, system prompts (not in Git)
+├── models/                    # Local model weights (not in Git)
 ├── main.py                    # Root entry point for API Server
 └── requirements.txt           # Project dependencies
 ```
@@ -49,26 +57,40 @@ Detailed architecture and flow documentation:
 ### Prerequisites
 - Python 3.10 or higher
 - Qdrant Vector Database (local or cloud)
+- An OpenAI-compatible LLM endpoint (vLLM or Ollama)
+- A local embedding model; a reranker is optional
 
 ### 1. Clone & Setup
 ```bash
-git clone <repository-url>
-cd chunking
+git clone -b improvements-after-atin https://github.com/vutl/RAG-TTS.git
+cd RAG-TTS/chunking
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
 ### 2. Configuration
-Create a `.env` file in the root directory:
+Create a `.env` file in `chunking/`:
 ```env
 QDRANT_URL=http://localhost:6333
-VLLM_API_URL=http://your-vllm-endpoint:8000/v1
+VLLM_API_URL=http://your-llm-endpoint:8000/v1   # Ollama: http://localhost:11434/v1
 VLLM_MODEL_NAME=Qwen/Qwen2.5-7B-Instruct
 EMBEDDING_MODEL_PATH=models/vietnamese_embedding
 RERANKER_MODEL_PATH=models/Vietnamese_Reranker
 SECRET_KEY=your_jwt_secret
 ```
+
+Retrieval and prompt settings (all in `app/core/config.py`). The code defaults keep the original behaviour; the last column is what the voice demo uses and what the numbers in [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) were measured with:
+
+| Variable | Values | Default | Voice demo |
+|---|---|---|---|
+| `RETRIEVAL_MODE` | `dense`, `hybrid` (BM25 + dense, RRF) | `dense` | `hybrid` |
+| `RERANKER_MODE` | `bi_encoder` (original), `cross_encoder` (how the checkpoint was trained), `none` | `bi_encoder` | `none` |
+| `ROUTER_MODE` | `llm` (one extra LLM call), `rules` | `llm` | `rules` |
+| `TEXT_TOP_K` | chunks in the prompt | `5` | `3` |
+| `QUERY_REWRITE_MIN_WORDS` | rewrite questions with at least N words, `0` = off | `0` | `25` |
+
+With the `Vietnamese_Reranker` checkpoint, do not use the default `bi_encoder`: it drops the checkpoint's scoring head and pushed the right chunk out of the top 5 in 113 of 154 test questions.
 
 ### 3. Start the Server
 ```bash
@@ -83,20 +105,23 @@ The API will be available at `http://localhost:1459`. You can access the interac
 ### Ingesting a Document via CLI
 For bulk processing or testing without the API:
 ```bash
-python -m app.ingestion.pipeline --input data/danh_gia.pdf --output out.json
+python scripts/ingest.py --input my_document.pdf --workspace-name my-workspace
 ```
 
 ### Asking a Question via API
 ```bash
 curl -X 'POST' \
-  'http://localhost:1459/api/chat' \
+  'http://localhost:1459/chat' \
   -H 'accept: application/json' \
   -H 'Content-Type: application/json' \
   -d '{
-  "message": "Những rủi ro chính trong báo cáo này là gì?",
-  "collection_name": "danh_gia"
+  "question": "Những rủi ro chính trong báo cáo này là gì?",
+  "workspace_id": "<workspace id from GET /workspaces>",
+  "system_prompt_id": "rag_answer"
 }'
 ```
+
+Add `?stream=true` to receive the answer token by token as server-sent events.
 
 ---
 
@@ -111,25 +136,30 @@ curl -X 'POST' \
 4.  **Indexing:** Vectorizes chunks and stores them in Qdrant per workspace collection with detailed metadata (document, page, source, type).
 
 ### Retrieval Strategy
-Our `hybrid_retrieval.py` implements a sophisticated multi-stage search:
-1.  **Sparse Search:** BM25 retrieves candidates based on exact keyword matches.
-2.  **Dense Search:** Bi-encoders find semantically similar content.
-3.  **Fusion:** RRF combines both lists to provide a balanced candidate set.
-4.  **Rerank:** A Cross-Encoder (Reranker) scores candidates against the query for the final top-K selection.
+`app/services/retrieval/retriever_service.py`, for text questions:
+1.  **Dense search:** the embedding model finds the 15 most similar chunks in Qdrant.
+2.  **Keyword search** (`RETRIEVAL_MODE=hybrid` only): BM25 (`lexical_index.py`) finds 15 chunks by exact words.
+3.  **Fusion** (hybrid only): RRF with k = 60 merges the two lists by rank.
+4.  **Rerank:** reorders the candidates according to `RERANKER_MODE`, or keeps their order (`none`, or if the reranker fails).
+5.  The first `TEXT_TOP_K` chunks go into the prompt.
 
 ---
 
 ## 📊 Development & Evaluation
-Use the scripts in `/scripts` to evaluate your retrieval performance:
-- `evaluate_retrieval.py`: Runs automated tests against ground truth.
-- `eval_rerank.py`: Compares different reranker models.
+```bash
+python -m pytest -q
+```
+
+Evaluation scripts in `scripts/`. They read test sets from `data/`, which are not included; the paths are set inside the scripts:
+- `evaluate_retrieval.py`: retrieval against ground truth.
+- `eval_rerank.py`: compares retrievers and rerankers.
 
 ---
 
 ## 📝 License
-This project is licensed under the MIT License - see the LICENSE file for details.
+The original README named the MIT License, but no LICENSE file is present in this copy.
 
 ## 👥 Authors & Acknowledgments
-- Maintained by the AI Engineering Team.
+- Built by the AI Engineering Team at ATIN.
 - Special thanks to the developers of LangChain, LangGraph, and Qdrant.
-- Vietnamese NLP powered by PhoBERT and community models.
+- Vietnamese NLP powered by pyvi and community models.
