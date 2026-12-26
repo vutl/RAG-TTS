@@ -42,6 +42,7 @@
   let playGen = 0;       // bumped on barge-in / new turn: pending pieces of the old turn are dropped
   let activeTurn = null;
   let botEl = null;
+  let bargeIn = true;    // the value this session was started with (the server keeps it too)
 
   const setStatus = (s) => { $("status").textContent = s; };
   const log = (cls, text) => {
@@ -54,6 +55,12 @@
     playGen += 1;
     for (const s of playing) { try { s.stop(); } catch (_) {} }
     playing = []; nextTime = 0;
+  }
+
+  function interruptAnswer() {
+    stopPlayback();
+    if (activeTurn !== null && botEl) botEl.textContent += "  [interrupted]";
+    activeTurn = null;   // ignore what the server still sends for this answer
   }
 
   function queueChunk(b64) {
@@ -78,7 +85,12 @@
     const m = JSON.parse(ev.data);
     switch (m.type) {
       case "ready": setStatus(`listening (${m.backend}, vad=${m.vad || "-"})`); break;
-      case "partial": $("partial").textContent = m.text; break;
+      case "partial":
+        $("partial").textContent = m.text;
+        // The server sends barge_in only while it is still generating. TTS is faster than
+        // playback, so the rest of a finished answer has to be stopped here.
+        if (bargeIn && playing.length) interruptAnswer();
+        break;
       case "final":
         $("partial").textContent = "";
         log("user", m.text);
@@ -91,8 +103,7 @@
         if (m.step === "e2e_first_tts_chunk") $("m_e2e").textContent = ms(m.ms);
         if (m.step === "rag_first_delta") $("m_rag").textContent = ms(m.ms);
         break;
-      case "barge_in":
-        stopPlayback(); if (botEl) botEl.textContent += "  [interrupted]"; activeTurn = null; break;
+      case "barge_in": interruptAnswer(); break;
       case "error": log("meta", `error (${m.stage || ""}): ${m.message}`); break;
       case "done": if (m.turn_id == null) setStatus("closed"); break;
     }
@@ -114,11 +125,12 @@
     ws.onmessage = onMessage;
     ws.onclose = () => { setStatus("closed"); cleanup(); };
     ws.onopen = () => {
+      bargeIn = $("barge_in").checked;
       ws.send(JSON.stringify({
         type: "start", sample_rate: TARGET_RATE,
         workspace_id: $("workspace_id").value.trim() || undefined,
         voice_id: $("voice_id").value.trim() || undefined,
-        barge_in: $("barge_in").checked,
+        barge_in: bargeIn,
       }));
       node.port.onmessage = (e) => { if (ws.readyState === 1) ws.send(e.data); };
       micCtx.createMediaStreamSource(micStream).connect(node);

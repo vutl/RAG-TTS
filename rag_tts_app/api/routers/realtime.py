@@ -18,8 +18,10 @@ Audio in: binary frames of PCM signed 16-bit little-endian, mono, 16 kHz
               {"type": "turn_start", turn_id, question}
               pipeline events (rag_delta, rag_segment, tts_chunk, timing, done, error)
               each tagged with turn_id. If the user starts speaking while a turn
-              is playing and barge_in is on: {"type": "barge_in", turn_id}, the
-              turn is cancelled server-side and the client must stop playback.
+              is being generated and barge_in is on: {"type": "barge_in", turn_id},
+              the turn is cancelled server-side and the client must stop playback.
+              After the turn's done event no barge_in is sent: the client stops
+              what is still playing on the first partial.
 
 lag_ms = wall time when the event was sent - wall time when the audio at end_s
 arrived. For a final this is the user-visible "end of speech -> transcript"

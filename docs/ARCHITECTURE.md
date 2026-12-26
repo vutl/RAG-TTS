@@ -116,13 +116,13 @@ flowchart TB
 
 ## 4. Real-time mode: streaming ASR over WebSocket (`/ui/live`)
 
-Upload mode (§1–3) has three costs: the user has to press stop, ASR starts only after the whole file arrives, and the user cannot interrupt the answer. Real-time mode keeps the same RAG → TTS pipeline but replaces the front end: the browser streams microphone audio over one WebSocket, the server transcribes while the user is speaking, an endpointer decides when the user has finished, and speaking while the answer is being generated interrupts it (barge-in; its limits are listed below).
+Upload mode (§1–3) has three costs: the user has to press stop, ASR starts only after the whole file arrives, and the user cannot interrupt the answer. Real-time mode keeps the same RAG → TTS pipeline but replaces the front end: the browser streams microphone audio over one WebSocket, the server transcribes while the user is speaking, an endpointer decides when the user has finished, and speaking during the answer interrupts it (barge-in).
 
 ```mermaid
 flowchart LR
     subgraph Browser["Browser (/ui/live)"]
         MIC["getUserMedia<br/>echoCancellation, noiseSuppression"] --> WL["AudioWorklet<br/>48 kHz → 16 kHz, Int16<br/>100 ms frames"]
-        PLAYER["Web Audio player<br/>stops on barge_in"]
+        PLAYER["Web Audio player<br/>stops on barge_in, or on the<br/>first partial while playing"]
     end
 
     subgraph Server["/api/voice/ws (FastAPI)"]
@@ -205,7 +205,7 @@ Setup: Windows 11, i7-12700K, `vad_offline` backend, Zipformer-30M int8 with 1 t
 | **0.5 s** (default) | 1.7% | 16.6% |
 | 0.8 s | 0.5% | 5.0% |
 
-WER barely changes between these settings, because the pieces are joined again when scoring. The damage is an incomplete question sent to the LLM. To limit it, speech that resumes within 1.5 s (`continuation_gap_s`) while the previous turn is still running, or after it was interrupted, is joined to the previous question.
+WER barely changes between these settings, because the pieces are joined again when scoring. The damage is an incomplete question sent to the LLM. To limit it, speech that resumes within 1.5 s (`continuation_gap_s`) while the previous turn is still running, or after the server interrupted it, is joined to the previous question.
 
 **The final is not always identical to offline decoding.** The model is the same, but the VAD cuts the audio first and can drop a soft first word. WER without and with the VAD: VIVOS 4.67% → 4.90%; FLEURS 6.6% → 9.6%, reduced to 8.6% by adding 0.3 s of audio before each segment (pre-roll). Quiet and telephone audio lose more (§9).
 
@@ -216,7 +216,7 @@ WER barely changes between these settings, because the pieces are joined again w
 ### Barge-in and its failure modes
 
 - **Rule:** if a turn is active and `barge_in` is on, any partial from the user cancels it. The server sets the turn's `cancel` event: the RAG thread stops reading, the TTS workers drain, `done {cancelled: true}` is sent, and the cancelled answer is not added to history. The client stops playback as soon as it receives `barge_in`.
-- **Known gap: speech after the server has finished.** A turn is active only while the server is still generating. TTS runs about 3-4x faster than real time, so the server always finishes well before playback does, even for a one-sentence answer. In 25 runs of each of 12 test questions, the median time from first sound to the end of generation was 0.4-5.8 s, for answers of 2-21 s. The first partial needs about 0.8 s of speech, so the user has to start speaking about 0.8 s before that point; later speech produces no `barge_in`: the old answer keeps playing until the next `turn_start`, that is, until the user has finished the new question and the 0.5 s silence has passed. Not fixed. The candidate fix is on the client: stop local playback on the first `partial` when barge-in is on.
+- **Speech after the server has finished.** TTS runs about 3-4x faster than real time, so the server finishes generating well before playback ends (median 0.4-5.8 s after the first sound, for answers of 2-21 s). From then on there is no turn to cancel and the server sends no `barge_in`. `live.js` therefore also stops playback itself on the first `partial` while audio is playing. Checked in Chrome against the running demo, with the question spoken after the server had finished: the old answer stopped 0.9 s after the user started to speak, together with the first partial; before this change it kept playing until the next `turn_start`, 2.3 s in this test with a 1.8 s question. Three limits remain: the server does not know that this answer was cut, so the full text stays in the history; for the same reason, speech that resumes within 1.5 s is not joined to the previous question; and a leak of the speaker into the mic can now stop an answer at any time during playback, not only while it is generated.
 - **False barge-in from the assistant's own voice.** If the answer plays through speakers, the mic hears it. The browser's `echoCancellation` handles most of it, but not all. Possible fixes, cheapest first: headphones; require N ms of speech or k characters before cancelling; server-side AEC that uses the played TTS audio as reference; or a speaker-verification gate that ignores audio matching the TTS voice (this reuses the ReDimNet embedder from the speaker-identification project).
 - **Short backchannels** ("ừ", "vâng") cancel the answer too. Fixing that needs a backchannel or intent filter, which is not implemented.
 
@@ -351,7 +351,7 @@ Same machine as §8. Normalized WER, numbers read out as words on both sides.
 | `scripts/bench_latency.py` | Latency was quoted from manual runs with no record | `scripts/` |
 | Tests with fake RAG/TTS (ordering with 1/2/4 workers, e2e clock, init-failure no-hang) | No tests | `tests/` |
 | Real-time mode: `/api/asr/stream`, `/api/voice/ws`, `/ui/live` | The user had to press stop and wait for upload + ASR, and could not interrupt | `api/routers/realtime.py`, `services/streaming_asr/`, `web/static/live.js` |
-| Barge-in: a `cancel` event that runs through the pipeline | No way to stop an answer that was already playing | `StreamContext.cancel`, `iter_pipeline_events` |
+| Barge-in: a `cancel` event that runs through the pipeline | No way to stop an answer that was already playing | `StreamContext.cancel`, `iter_pipeline_events`; `web/static/live.js` for the part already sent |
 | Pipeline split into `iter_pipeline_events` (plain events) plus an SSE wrapper | The pipeline could only be consumed as SSE | `services/streaming_pipeline_custom.py` |
 | `scripts/stream_asr_client.py` | No measurement of end-of-speech → transcript latency | `scripts/` |
 | `TemplateResponse(request, name, ...)` | `/ui` returned 500 on Starlette ≥ 1.0 (old signature removed) | `api/app.py` |

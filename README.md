@@ -187,7 +187,7 @@ The microphone only works on `localhost` or HTTPS (see [Browser Microphone Acces
 | `error` event with `stage: tts_init` | TTS failed to load. The message says why; check `/api/rag-tts/health` |
 | Microphone button does nothing | Page not on `localhost`/HTTPS, or mic permission denied |
 | Live mode: the answer interrupts itself | Speaker audio leaks into the mic. Use headphones, or untick "Barge-in" on `/ui/live` |
-| Live mode cuts you off mid-sentence | Speech that resumes within 1.5 s is joined to the interrupted question. If it still happens, raise `RAG_TTS_VAD_MIN_SILENCE_S` (default 0.5) |
+| Live mode cuts you off mid-sentence | Speech that resumes within 1.5 s is joined to the previous question, if its answer was still being generated. If it still happens, raise `RAG_TTS_VAD_MIN_SILENCE_S` (default 0.5) |
 
 ## RAG backend contract
 
@@ -279,7 +279,7 @@ Writes `outputs/benchmarks/latency_<timestamp>.{json,md}` with p50/p95 for ASR t
 
 ## Real-time Voice Mode (WebSocket)
 
-Open `http://127.0.0.1:8050/ui/live`. This mode is hands-free: the browser streams microphone audio, the server shows partial transcripts while you speak, a turn starts automatically when you stop, and speaking while the answer is being generated interrupts it (barge-in). The design and measurements are in [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-real-time-mode-streaming-asr-over-websocket-uilive).
+Open `http://127.0.0.1:8050/ui/live`. This mode is hands-free: the browser streams microphone audio, the server shows partial transcripts while you speak, a turn starts automatically when you stop, and speaking during the answer interrupts it (barge-in). The design and measurements are in [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-real-time-mode-streaming-asr-over-websocket-uilive).
 
 Protocol (both endpoints): binary frames are PCM s16le, mono, 16 kHz; control messages and results are JSON text frames.
 
