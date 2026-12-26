@@ -279,7 +279,7 @@ Writes `outputs/benchmarks/latency_<timestamp>.{json,md}` with p50/p95 for ASR t
 
 ## Real-time Voice Mode (WebSocket)
 
-Open `http://127.0.0.1:8050/ui/live`. This mode is hands-free: the browser streams microphone audio, the server shows partial transcripts while you speak, a turn starts automatically when you stop, and speaking during the answer interrupts it (barge-in). The design and measurements are in [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-real-time-mode-streaming-asr-over-websocket-uilive).
+Open `http://127.0.0.1:8050/ui/live`. This mode is hands-free: the browser streams microphone audio, the server shows partial transcripts while you speak, a turn starts automatically when you stop, and speaking while the answer is being generated interrupts it (barge-in). The design and measurements are in [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-real-time-mode-streaming-asr-over-websocket-uilive).
 
 Protocol (both endpoints): binary frames are PCM s16le, mono, 16 kHz; control messages and results are JSON text frames.
 

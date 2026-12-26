@@ -87,7 +87,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    subgraph request["one SSE request = one generator + 3+N threads"]
+    subgraph request["one SSE request = one generator + 2+N worker threads"]
         RW["rag_worker thread<br/>reads RAG SSE<br/>feeds aggregator"]
         SQ[("segment_q<br/>maxsize=16<br/>back-pressure")]
         T1["tts_worker 0"]
@@ -106,7 +106,7 @@ flowchart TB
     T1 & T2 & TN -. "None when worker exits" .-> RQ
 ```
 
-**Shutdown protocol.** When the RAG stream ends, `rag_worker` puts one `None` per worker on `segment_q`. Each worker exits and puts `None` on `result_q`. The coordinator stops after it has counted N of them. The generator stops once every thread has exited and `event_q` is empty. If the client disconnects, the generator's `finally` sets `stop_flag`, and every blocking `put`/`get` polls that flag every 250 ms, so no thread is left blocked.
+**Shutdown protocol.** When the RAG stream ends, `rag_worker` puts one `None` per worker on `segment_q`. Each worker exits and puts `None` on `result_q`. The coordinator stops after it has counted N of them. The generator stops once every thread has exited and `event_q` is empty. If the client disconnects, the generator's `finally` sets `stop_flag`, and every blocking queue `put`/`get` polls that flag every 100 ms, so no thread stays blocked on a queue. The exception is the RAG reader: it checks the flag only when a token arrives, so if the client leaves before the first token it can stay in the HTTP read for up to the read timeout (40 s). It is a daemon thread, and the generator waits at most 1 s for it.
 
 **Why ordering is needed.** With N workers, segment 2 (short) can finish before segment 1 (long). The browser schedules audio in arrival order, so without re-sequencing the answer would be spoken out of order. Each worker now streams a segment as pieces (`infer_stream`), so the buffer works per piece: `OrderedStreamBuffer.push(segment_id, event)` passes events of the segment currently being played straight through and holds events of later segments; `close(segment_id)` marks a segment finished and flushes whatever the next segment has already produced. A failed segment still closes, so one failure cannot block the sequence. `RAG_TTS_STREAM_TTS=0` returns to one `infer()` per segment (the older `OrderedResultBuffer` behaviour). In the browser, chunks are decoded one at a time through a promise chain, because `decodeAudioData` is asynchronous and short pieces could otherwise be scheduled out of order.
 
@@ -116,7 +116,7 @@ flowchart TB
 
 ## 4. Real-time mode: streaming ASR over WebSocket (`/ui/live`)
 
-Upload mode (§1–3) has three costs: the user has to press stop, ASR starts only after the whole file arrives, and the user cannot interrupt the answer. Real-time mode keeps the same RAG → TTS pipeline but replaces the front end: the browser streams microphone audio over one WebSocket, the server transcribes while the user is speaking, an endpointer decides when the user has finished, and speaking during the answer interrupts it (barge-in).
+Upload mode (§1–3) has three costs: the user has to press stop, ASR starts only after the whole file arrives, and the user cannot interrupt the answer. Real-time mode keeps the same RAG → TTS pipeline but replaces the front end: the browser streams microphone audio over one WebSocket, the server transcribes while the user is speaking, an endpointer decides when the user has finished, and speaking while the answer is being generated interrupts it (barge-in; its limits are listed below).
 
 ```mermaid
 flowchart LR
@@ -216,6 +216,7 @@ WER barely changes between these settings, because the pieces are joined again w
 ### Barge-in and its failure modes
 
 - **Rule:** if a turn is active and `barge_in` is on, any partial from the user cancels it. The server sets the turn's `cancel` event: the RAG thread stops reading, the TTS workers drain, `done {cancelled: true}` is sent, and the cancelled answer is not added to history. The client stops playback as soon as it receives `barge_in`.
+- **Known gap: speech after the server has finished.** A turn is active only while the server is still generating. TTS runs about 3-4x faster than real time, so the server always finishes well before playback does, even for a one-sentence answer. In 25 runs of each of 12 test questions, the median time from first sound to the end of generation was 0.4-5.8 s, for answers of 2-21 s. The first partial needs about 0.8 s of speech, so the user has to start speaking about 0.8 s before that point; later speech produces no `barge_in`: the old answer keeps playing until the next `turn_start`, that is, until the user has finished the new question and the 0.5 s silence has passed. Not fixed. The candidate fix is on the client: stop local playback on the first `partial` when barge-in is on.
 - **False barge-in from the assistant's own voice.** If the answer plays through speakers, the mic hears it. The browser's `echoCancellation` handles most of it, but not all. Possible fixes, cheapest first: headphones; require N ms of speech or k characters before cancelling; server-side AEC that uses the played TTS audio as reference; or a speaker-verification gate that ignores audio matching the TTS voice (this reuses the ReDimNet embedder from the speaker-identification project).
 - **Short backchannels** ("ừ", "vâng") cancel the answer too. Fixing that needs a backchannel or intent filter, which is not implemented.
 
@@ -377,4 +378,4 @@ The RAG service is the team's code. These are the changes made while running it 
 | Rule router | The LLM router's domain-specific examples sent in-scope questions on other documents to the no-retrieval route, and it cost an LLM call before retrieval | `ROUTER_MODE=rules` |
 | Text-RAG prompt without the image directive; chunks in the prompt configurable | Image instructions leaked into spoken answers; fewer chunks = shorter prefill | `RAG_TEXT_TEMPLATE`, `TEXT_TOP_K` |
 | Long-question rewrite: questions of at least N words are rewritten by the LLM into one or two short questions, used for retrieval and in the answer prompt | Real callers tell a story before the question; the 7B answer model refused although retrieval had the right article at rank 1. 22 real web questions x 2-3 runs: answerable Labour-Code questions answered correctly 57% -> 71% of runs, wrongly refused 29% -> 12%, out-of-scope still always refused; +0.84 s median (one LLM call) on long questions only | `QUERY_REWRITE_MIN_WORDS` (0 = off; demo 25), `QUERY_REWRITE_KEEP_ORIGINAL` |
-| Legal PDF parsing: chapter/article headings, preamble kept, header/footer bands not cut when no repeated header exists, failed image summaries not indexed, table detection guarded when camelot is missing | A 86-page law came out as 2 chunks; now 229 chunks covering all 219 articles | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |
+| Legal PDF parsing: chapter/article headings, preamble kept, header/footer bands not cut when no repeated header exists, failed image summaries not indexed (DOCX and text PDFs; the scanned-PDF path still stores a placeholder), table detection guarded when camelot is missing | A 86-page law came out as 2 chunks; now 229 chunks covering all 219 articles | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |
