@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
+from app.core.config import get_settings
 from app.domain import DocumentStatus, RetrievalResult
 from app.services.document.document_service import DocumentService
 from app.services.prompt.system_prompt_service import SystemPromptService
 from app.services.workspace.workspace_service import WorkspaceService
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -100,6 +104,8 @@ class ChatService:
             "document_ids": resolved_document_ids,
             "history": history,
             "system_prompt": prompt_data["prompt"],
+            "retry_system_prompt": self._optional_prompt(get_settings().REFUSAL_RETRY_PROMPT_ID),
+            "small_talk_system_prompt": self._optional_prompt(get_settings().SMALL_TALK_PROMPT_ID),
             "selected_image_ids": [],
             "context": "",
             "citations": [],
@@ -112,6 +118,16 @@ class ChatService:
             document_ids=resolved_document_ids,
             workspace_id=resolved_workspace_id,
         )
+
+    def _optional_prompt(self, prompt_id: str) -> str:
+        """Text of a prompt named in the settings; "" when unset or missing (the feature is off)."""
+        if not prompt_id:
+            return ""
+        data = self.system_prompt_service.get_by_id(prompt_id)
+        if not data:
+            logger.warning("System prompt '%s' from the settings does not exist", prompt_id)
+            return ""
+        return data["prompt"]
 
     async def chat(
         self,

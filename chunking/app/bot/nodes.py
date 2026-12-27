@@ -83,21 +83,31 @@ async def route_question(state: GraphState) -> GraphState:
     return {"route_decision": decision}
 
 
-_SMALL_TALK_RE = re.compile(
-    r"^\s*(?:(?:xin\s+)?chào|alo|hello|hi|hey|cảm\s+ơn|cám\s+ơn|tạm\s+biệt|bye"
-    r"|bạn\s+là\s+ai|bạn\s+tên\s+(?:là\s+)?gì|bạn\s+có\s+khỏe\s+không|bạn\s+làm\s+được\s+gì)\b",
-    re.IGNORECASE,
+_SMALL_TALK = (
+    r"(?:(?:xin\s+)?chào|alo|hello|hi|hey|cảm\s+ơn|cám\s+ơn|tạm\s+biệt|bye"
+    r"|(?:bạn|em|anh|chị)\s+(?:là\s+ai|tên\s+(?:là\s+)?gì|có\s+khỏe\s+không|làm\s+được\s+gì))\b"
 )
+_SMALL_TALK_RE = re.compile(r"^\s*" + _SMALL_TALK, re.IGNORECASE)
+# Words that add nothing to a greeting ("chào bạn nhé", "cảm ơn anh rất nhiều ạ").
+_FILLER = (
+    r"\b(?:bạn|em|anh|chị|cô|chú|bác|mình|tôi|trợ\s+lý|mọi\s+người|cả\s+nhà|buổi\s+(?:sáng|trưa|chiều|tối)"
+    r"|rất\s+nhiều|nhiều|nhé|nha|nhá|ạ|ơi|à|vậy|thế|hẹn\s+gặp\s+lại)\b"
+)
+_SMALL_TALK_OR_FILLER_RE = re.compile(rf"\b{_SMALL_TALK}|{_FILLER}", re.IGNORECASE)
 _IMAGE_REQUEST_RE = re.compile(
     r"(?:cho\s+(?:tôi|mình|em)\s+xem|hình\s+ảnh|sơ\s+đồ|biểu\s+đồ|bản\s+vẽ|\blogo\b)", re.IGNORECASE
 )
 
 
 def rule_route(question: str) -> str:
-    """ROUTER_MODE=rules: general only for short small talk; documents are searched otherwise."""
+    """ROUTER_MODE=rules: general only for short small talk; documents are searched otherwise.
+
+    A question behind a greeting ("alo, nghỉ phép năm bao nhiêu ngày") is a question: at most two
+    words may be left once greetings and filler words are taken out ("chào bạn, tôi là Nam")."""
     q = question.strip()
     if _SMALL_TALK_RE.match(q) and len(q.split()) <= 8:
-        return "general"
+        if len(re.findall(r"\w+", _SMALL_TALK_OR_FILLER_RE.sub(" ", q))) <= 2:
+            return "general"
     if _IMAGE_REQUEST_RE.search(q):
         return "rag_with_images"
     return "rag"
@@ -157,6 +167,10 @@ def _text_chunk_types() -> list[ChunkType]:
 
 async def retrieve_text_node(state: GraphState) -> GraphState:
     logger.info("--- NODE: Truy xuất văn bản ---")
+    return await _retrieve_text(state, top_k=max(1, int(get_settings().TEXT_TOP_K)), max_chars=7000)
+
+
+async def _retrieve_text(state: GraphState, *, top_k: int, max_chars: int) -> GraphState:
     question = state["question"]
     collections = state["collections"]
     document_ids = state.get("document_ids", [])
@@ -169,8 +183,9 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
         }
 
     retriever_service = get_retriever_service()
-    top_k = max(1, int(get_settings().TEXT_TOP_K))
-    search_question = await rewrite_long_question(question)
+    search_question = state.get("search_question")  # already there on a second try
+    if search_question is None:
+        search_question = await rewrite_long_question(question)
     retrieval_results = []
     for collection in collections:
         try:
@@ -191,7 +206,7 @@ async def retrieve_text_node(state: GraphState) -> GraphState:
     built_context = CONTEXT_BUILDER.build(
         combined_result,
         max_chunks=top_k,
-        max_chars=7000,
+        max_chars=max_chars,
         include_images=False,
         include_tables=True,
     )
@@ -270,7 +285,8 @@ def _format_history(history) -> str:
 
 def build_general_prompt(state: GraphState) -> str:
     formatted_history = _format_history(state["history"])
-    return state.get("system_prompt", "") + "\n\n" + GENERAL_TEMPLATE.format(
+    persona = state.get("small_talk_system_prompt") or state.get("system_prompt", "")
+    return persona + "\n\n" + GENERAL_TEMPLATE.format(
         history=formatted_history if formatted_history else "Chưa có",
         question=state["question"],
     )
@@ -285,6 +301,37 @@ def build_rag_prompt(state: GraphState) -> str:
         context=context if context else "Không có ngữ cảnh nào được tìm thấy.",
         question=_prompt_question(state),
     )
+
+
+def refusal_match(text: str) -> str:
+    """"yes" if the text starts with REFUSAL_TEXT, "maybe" if it is only the beginning of it
+    (more words could complete it), else "no"."""
+    target = " ".join(get_settings().REFUSAL_TEXT.lower().split())
+    text = " ".join(text.lower().split())
+    if not target:
+        return "no"
+    if text.startswith(target):
+        return "yes"
+    return "maybe" if target.startswith(text) else "no"
+
+
+def can_retry(state: GraphState) -> bool:
+    return bool(state.get("retry_system_prompt") and state.get("context")) and state.get("route_decision") == "rag"
+
+
+async def retrieve_for_retry(state: GraphState) -> tuple[str, GraphState]:
+    """Second try after a refusal: (answer prompt, state update). More passages than the first
+    time, and REFUSAL_RETRY_PROMPT_ID as the system prompt."""
+    logger.info("Refused: searching again with more passages")
+    settings = get_settings()
+    found = await _retrieve_text(
+        state,
+        top_k=max(int(settings.REFUSAL_RETRY_TOP_K), int(settings.TEXT_TOP_K)),
+        max_chars=int(settings.REFUSAL_RETRY_MAX_CHARS),
+    )
+    if not found.get("context"):  # the search failed this time: ask with the first passages
+        found = {}
+    return build_rag_prompt({**state, **found, "system_prompt": state["retry_system_prompt"]}), found
 
 
 def parse_display_images(full_response_text: str) -> tuple[str, list[str]]:
@@ -316,8 +363,14 @@ async def generate_answer_node(state: GraphState) -> GraphState:
     """RAG answer — dùng system_prompt động + RAG_TEMPLATE."""
     logger.info("--- NODE: Tạo câu trả lời RAG ---")
     full_response_text = await generate_llm_response_async(build_rag_prompt(state))
+    found: GraphState = {}
+    if can_retry(state) and refusal_match(full_response_text) == "yes":
+        retry_prompt, found = await retrieve_for_retry(state)
+        second = await generate_llm_response_async(retry_prompt)
+        if second.strip() and second != LLM_ERROR_MESSAGE:
+            full_response_text = second
     user_facing_text, image_ids_to_display = parse_display_images(full_response_text)
-    return {"generation": user_facing_text, "selected_image_ids": image_ids_to_display}
+    return {**found, "generation": user_facing_text, "selected_image_ids": image_ids_to_display}
 
 
 def decide_next_node(state: GraphState) -> str:

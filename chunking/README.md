@@ -80,7 +80,7 @@ RERANKER_MODEL_PATH=models/Vietnamese_Reranker
 SECRET_KEY=your_jwt_secret
 ```
 
-Retrieval and prompt settings (all in `app/core/config.py`). The code defaults keep the original behaviour; the last column is what the voice demo uses and what the numbers in [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) were measured with:
+Retrieval and prompt settings (all in `app/core/config.py`). The code defaults keep the original behaviour; the last column is what the voice demo uses. The numbers in [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) were measured with it too, without the last four rows (second try, small talk) unless a table says otherwise:
 
 | Variable | Values | Default | Voice demo |
 |---|---|---|---|
@@ -89,6 +89,10 @@ Retrieval and prompt settings (all in `app/core/config.py`). The code defaults k
 | `ROUTER_MODE` | `llm` (one extra LLM call), `rules` | `llm` | `rules` |
 | `TEXT_TOP_K` | chunks in the prompt | `5` | `3` |
 | `QUERY_REWRITE_MIN_WORDS` | rewrite questions with at least N words, `0` = off | `0` | `25` |
+| `REFUSAL_RETRY_PROMPT_ID` | system prompt for one second try when the answer is `REFUSAL_TEXT`; empty = off | empty | a less strict voice prompt |
+| `REFUSAL_RETRY_TOP_K`, `REFUSAL_RETRY_MAX_CHARS` | chunks and characters in the second prompt | `8`, `12000` | same |
+| `REFUSAL_TEXT` | start of the refusal sentence. The first system prompt must tell the model to refuse with exactly this sentence, otherwise there is never a second try | `Xin lỗi, tài liệu hiện có không có thông tin này` | same |
+| `SMALL_TALK_PROMPT_ID` | system prompt for greetings; empty = the request's own prompt | empty | a short greeting prompt |
 
 With the `Vietnamese_Reranker` checkpoint, do not use the default `bi_encoder`: it drops the checkpoint's scoring head and pushed the right chunk out of the top 5 in 113 of 154 test questions.
 

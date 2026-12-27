@@ -19,3 +19,5 @@ class GraphState(TypedDict, total=False):
     selected_image_ids: List[str]
     image_base64_map: dict[str, str]  # Mapping display image id -> base64_string
     system_prompt: str  # Nội dung system prompt (chỉ persona, template tự ghép)
+    retry_system_prompt: str  # REFUSAL_RETRY_PROMPT_ID, or "" when off
+    small_talk_system_prompt: str  # SMALL_TALK_PROMPT_ID, or "" to use system_prompt

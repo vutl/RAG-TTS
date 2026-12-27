@@ -18,12 +18,15 @@ from typing import Any, AsyncIterator
 from app.bot.nodes import (
     build_general_prompt,
     build_rag_prompt,
+    can_retry,
     parse_display_images,
+    refusal_match,
+    retrieve_for_retry,
     retrieve_image_node,
     retrieve_text_node,
     route_question,
 )
-from app.core.llm import stream_llm_response_async
+from app.core.llm import LLM_ERROR_MESSAGE, stream_llm_response_async
 
 _MARKER = "[display_images"
 
@@ -86,6 +89,40 @@ class DisplayCommandFilter:
         return 0
 
 
+async def _stream_answer(state: dict[str, Any], prompt: str) -> AsyncIterator[str]:
+    """The answer's deltas. With REFUSAL_RETRY_PROMPT_ID, a refusal is replaced by a second try
+    (``state`` then gets the passages of the second search).
+
+    The first words are held back only while they could still be the refusal sentence. An ordinary
+    answer differs from it at the first word or two, so it starts as early as before."""
+    held = ""
+    deciding = can_retry(state)
+    async for delta in stream_llm_response_async(prompt):
+        if not deciding:
+            yield delta
+            continue
+        held += delta
+        if refusal_match(held) == "no":
+            deciding = False
+            yield held
+    if not deciding:
+        return
+    if refusal_match(held) != "yes":  # stopped in the middle of the sentence
+        if held:
+            yield held
+        return
+    retry_prompt, found = await retrieve_for_retry(state)
+    state.update(found)
+    said_something = False
+    async for delta in stream_llm_response_async(retry_prompt):
+        if delta == LLM_ERROR_MESSAGE:
+            break
+        said_something = said_something or bool(delta.strip())
+        yield delta
+    if not said_something:
+        yield held
+
+
 async def stream_chat_graph(inputs: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
     """Yield {"delta": str} events, then one {"final_state": dict} with the same keys the graph
     would have produced (route_decision, retrieval results, generation, selected_image_ids, ...)."""
@@ -102,7 +139,8 @@ async def stream_chat_graph(inputs: dict[str, Any]) -> AsyncIterator[dict[str, A
 
     pieces: list[str] = []
     display_filter = DisplayCommandFilter() if decision != "general" else None
-    async for delta in stream_llm_response_async(prompt):
+    source = stream_llm_response_async(prompt) if decision == "general" else _stream_answer(state, prompt)
+    async for delta in source:
         pieces.append(delta)
         text = display_filter.feed(delta) if display_filter else delta
         if text:

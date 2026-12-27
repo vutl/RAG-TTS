@@ -112,6 +112,18 @@ class Settings(BaseSettings):
     # Also show the original words in the answer prompt, under the rewritten question. Off: on real
     # callers' questions the story pulled the 7B model back to refusing (docs/ARCHITECTURE.md in the repository root).
     QUERY_REWRITE_KEEP_ORIGINAL: bool = False
+    # Second try for a refused question. A strict prompt and few passages make a small model refuse
+    # when the caller's everyday words differ from the document's, or the right passage is just
+    # below TEXT_TOP_K. If the answer is REFUSAL_TEXT, the documents are searched again with
+    # REFUSAL_RETRY_TOP_K passages and asked with this system prompt. Other answers are not
+    # touched. "" disables it (original behaviour). Text route only.
+    REFUSAL_RETRY_PROMPT_ID: str = ""
+    REFUSAL_RETRY_TOP_K: int = 8
+    REFUSAL_RETRY_MAX_CHARS: int = 12000
+    REFUSAL_TEXT: str = "Xin lỗi, tài liệu hiện có không có thông tin này"
+    # System prompt for greetings and small talk (the "general" route). "" uses the request's own
+    # prompt (original); a documents-only prompt answers "xin chào" with the refusal sentence.
+    SMALL_TALK_PROMPT_ID: str = ""
     OCR_PAGE_CONCURRENCY: int = 2
     OCR_MAX_OUTPUT_TOKENS: int = 2048
     TEXT_CHUNK_MAX_CHARS: int = 2200

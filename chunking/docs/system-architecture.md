@@ -548,7 +548,7 @@ Vai trò:
 - retrieval lấy context
 - generation tạo câu trả lời
 
-Router có hai chế độ (`ROUTER_MODE`): `llm` (mặc định, gọi LLM để phân loại) và `rules` (chỉ câu chào hỏi vào `general`, câu hỏi về ảnh vào `rag_with_images`, còn lại vào `rag`; không gọi LLM).
+Router có hai chế độ (`ROUTER_MODE`): `llm` (mặc định, gọi LLM để phân loại) và `rules` (chỉ câu chào hỏi, không kèm câu hỏi, vào `general`, câu hỏi về ảnh vào `rag_with_images`, còn lại vào `rag`; không gọi LLM).
 
 Khi `stream=true`, [app/bot/streaming.py](../app/bot/streaming.py) chạy cùng các node theo cùng thứ tự router → retrieve, rồi stream trực tiếp từng token của LLM. Đường này không đi qua graph đã compile, nên nếu sửa thứ tự trong `graph.py` thì phải sửa cả `streaming.py`.
 
@@ -563,6 +563,7 @@ Flow:
 - rerank theo `RERANKER_MODE`
 - fallback về thứ tự trước rerank nếu reranker lỗi
 - lấy `TEXT_TOP_K` chunk đầu (mặc định 5), format thành context string
+- nếu bật `REFUSAL_RETRY_PROMPT_ID` và câu trả lời là câu từ chối (`REFUSAL_TEXT`): tìm lại một lần với `REFUSAL_RETRY_TOP_K` chunk (mặc định 8) và hỏi lại bằng system prompt đó; các câu trả lời khác không bị ảnh hưởng. Khi vượt `REFUSAL_RETRY_MAX_CHARS`, chunk có điểm vector thấp bị bỏ trước
 
 Lưu ý kiến trúc:
 
@@ -741,4 +742,6 @@ Mỗi thay đổi có biến cấu hình, và giá trị mặc định giữ hà
 | Router theo luật | Router LLM đẩy nhầm câu trong tài liệu sang nhánh không retrieval | `ROUTER_MODE` |
 | Số chunk trong prompt | Prompt ngắn hơn thì token đầu tiên ra sớm hơn | `TEXT_TOP_K` |
 | Viết lại câu hỏi dài | Model 7B từ chối khi câu hỏi nằm trong một câu chuyện dài | `QUERY_REWRITE_MIN_WORDS`, `QUERY_REWRITE_KEEP_ORIGINAL` |
+| Thử lại một lần sau khi từ chối | Người hỏi dùng lời thường ngày, tài liệu dùng từ ngữ luật; hoặc đoạn đúng nằm ngay dưới `TEXT_TOP_K` | `REFUSAL_RETRY_PROMPT_ID`, `REFUSAL_RETRY_TOP_K`, `REFUSAL_RETRY_MAX_CHARS`, `REFUSAL_TEXT` |
+| Prompt riêng cho câu chào hỏi | Prompt "chỉ trả lời theo tài liệu" đáp lại "xin chào" bằng câu từ chối | `SMALL_TALK_PROMPT_ID` |
 | Parse PDF văn bản luật | Heading "Chương", "Điều" không được nhận ra; một bộ luật chỉ ra 2 chunk | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |

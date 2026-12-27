@@ -8,7 +8,7 @@ Audio input -> ASR -> streaming RAG -> segmented TTS -> streamed audio playback
 
 ![System architecture: browser, voice server, RAG service and document indexing](docs/images/architecture.png)
 
-Drawn with the settings used for the measurements: hybrid search, 3 chunks in the prompt, rewriting of long questions, 2 TTS workers. The code defaults are dense search, 5 chunks, no rewriting and 1 worker.
+Drawn with the settings used for the measurements: hybrid search, 3 chunks in the prompt, rewriting of long questions, 2 TTS workers. The second try after a refused answer was added later. The code defaults are dense search, 5 chunks, no rewriting, no second try and 1 worker.
 
 The app is designed as a thin integration layer around:
 

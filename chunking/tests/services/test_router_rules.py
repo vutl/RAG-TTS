@@ -12,12 +12,17 @@ from app.bot.nodes import rule_route
     "Kết hôn thì được nghỉ mấy ngày?",
     "Chào bạn, cho tôi hỏi người lao động được nghỉ phép năm bao nhiêu ngày?",
     "Giá vàng hôm nay là bao nhiêu?",                  # retrieval finds nothing, prompt refuses
+    "Alo, nghỉ phép năm bao nhiêu ngày?",              # short question behind a greeting
+    "chào bạn lương thử việc bao nhiêu",
+    "Hi, tôi muốn nghỉ việc",
 ])
 def test_questions_go_to_rag(question):
     assert rule_route(question) == "rag"
 
 
-@pytest.mark.parametrize("question", ["Xin chào", "chào bạn!", "Cảm ơn nhé", "Bạn là ai?", "tạm biệt"])
+@pytest.mark.parametrize("question", ["Xin chào", "chào bạn!", "Cảm ơn nhé", "Bạn là ai?", "tạm biệt",
+                                      "xin chào bạn là ai", "Chào em, em tên là gì?", "cảm ơn bạn rất nhiều ạ",
+                                      "chào bạn tôi là Nam", "bạn làm được gì"])
 def test_small_talk_goes_to_general(question):
     assert rule_route(question) == "general"
 

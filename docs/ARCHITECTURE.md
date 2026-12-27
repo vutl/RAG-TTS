@@ -280,7 +280,7 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 3. **More hardware for the remaining ~1-2 s.** The LLM's prefill and first token (0.5-1.5 s for a ~1.5k-token prompt on an RTX 2070) and the CPU embedder are what is left (§8). A larger GPU would let the embedder and TTS move to the GPU and shorten prefill.
 4. **Batched TTS server.** One process that batches segments from all requests, instead of N threads per request sharing one model.
 5. **ASR text for RAG.** Transcripts are lower-case with no punctuation. Add punctuation restoration and inverse text normalization (numbers, dates, English terms) before retrieval.
-6. **Answer quality.** The 7B LLM is the weakest stage (§9): wrong refusals, and misheard words repeated in the answer. A separate "can this be answered?" check and a larger model are the next things to try.
+6. **Answer quality.** The 7B LLM is the weakest stage (§9): wrong rules picked for everyday questions, and misheard words repeated in the answer. The second try fixes most wrong refusals but costs about 5 s to the first sound. A larger model is the next thing to try.
 7. **Model license.** The Zipformer checkpoint is CC-BY-NC-ND: research and demo use only.
 
 ---
@@ -332,9 +332,10 @@ Same machine as §8. Normalized WER, numbers read out as words on both sides.
 | 12 questions × 25 synthetic voices | 297 of 300 answered correctly |
 | 24 runs in each of 14 conditions (clean + 13 simulated noise/codec) | 22-23 of 24 correct in every condition |
 | Right article in the top 3 | 583 of 583, including 23 misheard transcripts |
+| 42 new questions in everyday words, 32 answerable from the law and 10 not (sent as text, run once) | without → with the second try after a refusal: right 13 → 21, incomplete 2 → 3, wrong 6 → 7, refused 11 → 1 of 32; the 10 others refused both times |
 | Long real questions from the web (sent as text) | 57% of answerable runs correct → 71% after adding the question rewrite; out-of-scope questions always refused |
 
-**Where it breaks.** Not retrieval but the LLM: one wrong tone mark in the transcript can make it refuse an answerable question, and in 14 of 49 runs with an ASR error it repeated the misheard word aloud.
+**Where it breaks.** Not retrieval but the LLM: one wrong tone mark in the transcript can make it refuse an answerable question, and in 14 of 49 runs with an ASR error it repeated the misheard word aloud. Everyday wording is harder than the law's own words: about one in five of the 32 answers above is wrong, most of them on the first try, for example the rule for monthly pay given to someone paid by the day. The second try does not touch those. The questions and their reference answers were written by an LLM from the law text; two LLM judges graded the answers separately and agreed on all 42.
 
 ---
 
@@ -368,7 +369,7 @@ Same machine as §8. Normalized WER, numbers read out as words on both sides.
 
 ## Changes to the bundled RAG service (`chunking/`)
 
-The RAG service is the team's code. These are the changes made while running it locally; each one is behind a setting whose code default keeps the original behaviour, unless it was a plain bug. The numbers in §8 and §9 were measured with `RETRIEVAL_MODE=hybrid`, `RERANKER_MODE=none`, `ROUTER_MODE=rules`, `TEXT_TOP_K=3`, `QUERY_REWRITE_MIN_WORDS=25`, not with the code defaults.
+The RAG service is the team's code. These are the changes made while running it locally; each one is behind a setting whose code default keeps the original behaviour, unless it was a plain bug. The numbers in §8 and §9 were measured with `RETRIEVAL_MODE=hybrid`, `RERANKER_MODE=none`, `ROUTER_MODE=rules`, `TEXT_TOP_K=3`, `QUERY_REWRITE_MIN_WORDS=25`, not with the code defaults. The second try after a refusal and the small-talk prompt were added later: only the row on everyday words in §9 includes them.
 
 | Change | Problem it fixes | Setting / where |
 |---|---|---|
@@ -378,4 +379,6 @@ The RAG service is the team's code. These are the changes made while running it 
 | Rule router | The LLM router's domain-specific examples sent in-scope questions on other documents to the no-retrieval route, and it cost an LLM call before retrieval | `ROUTER_MODE=rules` |
 | Text-RAG prompt without the image directive; chunks in the prompt configurable | Image instructions leaked into spoken answers; fewer chunks = shorter prefill | `RAG_TEXT_TEMPLATE`, `TEXT_TOP_K` |
 | Long-question rewrite: questions of at least N words are rewritten by the LLM into one or two short questions, used for retrieval and in the answer prompt | Real callers tell a story before the question; the 7B answer model refused although retrieval had the right article at rank 1. 22 real web questions x 2-3 runs: answerable Labour-Code questions answered correctly 57% -> 71% of runs, wrongly refused 29% -> 12%, out-of-scope still always refused; +0.84 s median (one LLM call) on long questions only | `QUERY_REWRITE_MIN_WORDS` (0 = off; demo 25), `QUERY_REWRITE_KEEP_ORIGINAL` |
+| One more try after a refusal: if the answer is the fixed refusal sentence, search again with 8 chunks instead of 3 and ask with a less strict prompt. The first words are held back only while they could still be that sentence | The 7B model refused when the caller's words differed from the law's ("giữ bằng đại học" against "giữ bản chính văn bằng"), or when the right article was just below the top 3. Results in §9. Cost: about 5 s to the first sound (1.8-6.0 s, 8 questions) for a question that needs it, which includes every question the documents do not answer | `REFUSAL_RETRY_PROMPT_ID` (empty = off), `REFUSAL_RETRY_TOP_K`, `REFUSAL_RETRY_MAX_CHARS`, `REFUSAL_TEXT` |
+| Own prompt for small talk; the rule router searches when a question follows the greeting | "Xin chào, bạn là ai?" was answered with the refusal sentence, and "Alo, nghỉ phép năm bao nhiêu ngày?" was taken for a greeting | `SMALL_TALK_PROMPT_ID` (empty = off), `ROUTER_MODE=rules` |
 | Legal PDF parsing: chapter/article headings, preamble kept, header/footer bands not cut when no repeated header exists, failed image summaries not indexed (DOCX and text PDFs; the scanned-PDF path still stores a placeholder), table detection guarded when camelot is missing | A 86-page law came out as 2 chunks; now 229 chunks covering all 219 articles | `app/utils/text_processing.py`, `app/utils/header_detector.py`, `app/ingestion/` |
