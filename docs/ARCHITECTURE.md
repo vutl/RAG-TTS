@@ -261,7 +261,7 @@ python scripts/bench_latency.py --audio samples/*.wav --runs 5 --warmup 1 --work
 | Upload mode: offline ASR on the finished utterance | Streaming ASR | Simple and accurate; utterances are short questions | Adds upload + ASR time after the user stops; no barge-in (real-time mode in §4 removes both) |
 | Real-time default: VAD + offline model (pseudo-streaming) | True streaming transducer | I found only offline Vietnamese Zipformer checkpoints; same model and full context as upload mode | Partial cost grows with utterance length; latency ≈ VAD silence + decode; the VAD can cut soft speech (§4) |
 | WebSocket + binary PCM16 for real-time mode | SSE upload / Opus frames | Needs a client → server audio channel; PCM keeps the server free of codec work | ~256 kbit/s upstream (Opus would be ~10× smaller) |
-| ASR on CPU (int8) | GPU ASR | GPU is the scarce resource (the LLM) | CPU-bound; must not run on the event loop |
+| ASR on CPU (int8) | GPU ASR, FP32 weights | GPU is the scarce resource (the LLM); INT8 has the same WER and needs a quarter less time than FP32 (§9) | CPU-bound; must not run on the event loop |
 | TTS on CPU in the 8 GB demo | TTS on the GPU | Qwen2.5-7B Q4 and TTS together overflowed 8 GB: first audio 31-60 s, against 4-6 s with TTS on CPU | RTF ≈ 0.3 instead of ≈ 0.13 |
 | No reranker in the demo | Cross-encoder reranker | On a 158-question test set hybrid retrieval already had the right chunk in the top 5 every time; the reranker did not improve it and cost ~3.7 s on CPU | Questions that share few words with the documents may need one |
 | Segment-level TTS, streamed in ~0.3 s pieces | Whole-answer TTS / token-level | Whole answer = seconds of silence; per-token = choppy prosody | The LLM still has to finish the first segment's text |
@@ -324,6 +324,20 @@ Same machine as §8. Normalized WER, numbers read out as words on both sides.
 - On FLEURS, ordinary Vietnamese words have a 2.3% error rate; foreign words and loanwords about 70%. Hotwords fix known terms only.
 - Stationary noise (office, bus, kitchen) is almost harmless even at 0 dB SNR. Babble (15-17%) and a distant microphone (16%) are not. These conditions were simulated.
 - Through the live VAD, simulated telephone audio goes from 7.1% to 29.9% (25.9% with pre-roll): many quiet or narrow-band utterances never open a segment.
+
+**INT8 against the original weights.** The publisher provides the PyTorch checkpoint and two ONNX exports of it, FP32 and INT8 (dynamic quantization: the weights of the encoder's matrix multiplications become 8-bit integers, the convolutions stay FP32). All three on the same audio, with the same greedy search and the same 30 s cutting:
+
+| | PyTorch | ONNX FP32 | **ONNX INT8** (used here) |
+|---|---|---|---|
+| WER, VIVOS (7,722 words) | 4.60% | 4.61% | 4.69% |
+| WER, VietMed, 81 long pieces (35,920 words) | 10.57% | 10.57% | 10.59% |
+| WER, Vietnamese with English terms, ViMedCSS (43,411 words) | 19.94% | 20.00% | 20.04% |
+| WER, all sets, also noise and simulated talks (94,731 words) | 14.10% | 14.13% | 14.17% |
+| 10 s clip, one CPU thread | 230 ms | 207 ms | **151 ms** |
+| memory of the loaded model | 168 MB | 144 MB | **84 MB** |
+| size of the files | 107 MB | 101 MB | **30 MB** |
+
+INT8 minus FP32 is +0.04 points of WER (95% range -0.03 to +0.10). These WERs were measured with four threads; with one thread, as used here, INT8 gives 14.15% (+0.01, -0.05 to +0.08). The export to ONNX alone makes it only about 9% faster; the rest comes from INT8. The model runs on the CPU because the LLM needs the GPU, not because the device is small.
 
 **Whole pipeline (public Labour Code document, spoken questions)**
 
