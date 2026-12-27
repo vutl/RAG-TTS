@@ -6,6 +6,10 @@ FastAPI application for testing an end-to-end Vietnamese voice pipeline:
 Audio input -> ASR -> streaming RAG -> segmented TTS -> streamed audio playback
 ```
 
+![System architecture: browser, voice server, RAG service and document indexing](docs/images/architecture.png)
+
+Drawn with the settings used for the measurements: hybrid search, 3 chunks in the prompt, rewriting of long questions, 2 TTS workers. The code defaults are dense search, 5 chunks, no rewriting and 1 worker.
+
 The app is designed as a thin integration layer around:
 
 - a RAG chat API that supports SSE-style streaming,
@@ -87,7 +91,7 @@ What works with what:
 Use Python 3.10–3.12 (the widest wheel support for PyTorch and the speech libraries).
 
 ```bash
-git clone -b improvements-after-atin https://github.com/vutl/RAG-TTS.git && cd RAG-TTS
+git clone https://github.com/vutl/RAG-TTS.git && cd RAG-TTS
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -U pip
 pip install -e ".[dev]"

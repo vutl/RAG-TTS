@@ -62,7 +62,7 @@ Detailed architecture and flow documentation:
 
 ### 1. Clone & Setup
 ```bash
-git clone -b improvements-after-atin https://github.com/vutl/RAG-TTS.git
+git clone https://github.com/vutl/RAG-TTS.git
 cd RAG-TTS/chunking
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
